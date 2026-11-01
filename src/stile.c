@@ -67,6 +67,7 @@ struct STile_s
 	int writeid;
 	int readid;
 	int pending;
+	int nqueued;
 
 	size_t (*copy)(STile_t *dev, const char *src, char *dst, size_t stride);
 	const Convert_t *copy_conv;
@@ -143,19 +144,22 @@ EXT_API void *stile_create(const char *devicename, device_type_e type, STileConf
 	{
 		dev->dst_width = config->transfer.width;
 		dev->ntiles_x = dev->src_width / dev->dst_width;
-		dev->tile_xoff = (dev->src_width - dev->ntiles_x * dev->dst_width) / 2;
 	}
 	if (config->transfer.height > 0)
 	{
 		dev->dst_height = config->transfer.height;
 		dev->ntiles_y = dev->src_height / dev->dst_height;
-		dev->tile_yoff = (dev->src_height - dev->ntiles_y * dev->dst_height) / 2;
 	}
 	if (config->ntiles && config->ntiles < (dev->ntiles_x * dev->ntiles_y) && config->ntiles < dev->ntiles_x)
 	{
 		dev->ntiles_x = config->ntiles;
 		dev->ntiles_y = 1;
 	}
+	/// the grid is centred in the source image, on the final grid
+	if (dev->src_width >= dev->ntiles_x * dev->dst_width)
+		dev->tile_xoff = (dev->src_width - dev->ntiles_x * dev->dst_width) / 2;
+	if (dev->src_height >= dev->ntiles_y * dev->dst_height)
+		dev->tile_yoff = (dev->src_height - dev->ntiles_y * dev->dst_height) / 2;
 	dev->ntiles = dev->ntiles_x * dev->ntiles_y;
 	if (dev->ntiles == 0)
 	{
@@ -274,6 +278,7 @@ static void _stile_createtilebuffers(STile_t *dup, int nframes, uint32_t ntiles)
 	{
 		dup->buffers[i].id = i;
 		dup->buffers[i].size = tile_bytes;
+		dup->buffers[i].state = queued;
 		if (i > 0)
 			dup->buffers[i - 1].next = &dup->buffers[i];
 		dup->buffers[i].next = &dup->buffers[0];
@@ -309,6 +314,7 @@ static void _stile_createtilebuffers(STile_t *dup, int nframes, uint32_t ntiles)
 	dup->writeid = 0;
 	dup->readid = 0;
 	dup->pending = 0;
+	dup->nqueued = dup->nbuffers;
 }
 
 static void _stile_linkring(FrameBuffer_t *buffers, int n)
@@ -420,9 +426,8 @@ EXT_API int stile_fd(STile_t *dev, int writer)
 EXT_API int stile_start(STile_t *dev)
 {
 	if (dev->type == device_output)
-		dev->curbuffer = &dev->buffers[0];
-	else
 	{
+		dev->curbuffer = &dev->buffers[0];
 		dev->src2dst_stride = dev->dst_width * dev->copy_conv->ops.bpp(dev->copy_ctx, 0);
 		dev->src_stride = dev->src_width * dev->copy_conv->ops.bpp(dev->copy_ctx, 0);
 	}
@@ -443,6 +448,13 @@ EXT_API int stile_queue(STile_t *dev, int id, void *mem, size_t bytesused, int f
 			err("stile: unknown buffer id %d to push back", id);
 			return -1;
 		}
+		if (dev->buffers[id].state != dequeued)
+		{
+			err("stile: buffer %d returned in state %d, expected dequeued", id, dev->buffers[id].state);
+			return -1;
+		}
+		dev->buffers[id].state = queued;
+		dev->nqueued++;
 		return 0;
 	}
 	if (id < 0 || id >= dev->nbuffers)
@@ -460,18 +472,31 @@ EXT_API int stile_queue(STile_t *dev, int id, void *mem, size_t bytesused, int f
 		const uint8_t *src = (const uint8_t *)mem;
 		if (src_dmabuf)
 			sdmabuf_sync(src_dmabuf, 1);
+		uint32_t ntiles = dev->ntiles_x * dev->ntiles_y;
+		if (ntiles > (uint32_t)dup->nbuffers)
+			ntiles = dup->nbuffers;
+		if (dup->nqueued < (int)ntiles)
+		{
+			if (src_dmabuf)
+				sdmabuf_sync(src_dmabuf, 0);
+			err("stile: too slow");
+			errno = EAGAIN;
+			return -1;
+		}
 		for (uint32_t ty = 0; ty < dev->ntiles_y; ty++)
 		{
 			for (uint32_t tx = 0; tx < dev->ntiles_x; tx++)
 			{
 				int slot = dup->writeid;
-				if (dup->buffers[slot].state == ready)
+				if (dup->buffers[slot].state != queued)
 				{
+					if (src_dmabuf)
+						sdmabuf_sync(src_dmabuf, 0);
 					err("stile: too slow");
 					errno = EAGAIN;
 					return -1;
 				}
-				uint32_t xoffset0 = tx * dev->src2dst_stride;
+				uint32_t xoffset0 = dev->tile_xoff * (dev->src2dst_stride / dev->dst_width) + tx * dev->src2dst_stride;
 				uint32_t y0 = dev->tile_yoff + ty * dev->dst_height;
 				uint8_t *d = (uint8_t *)dup->buffers[slot].mem;
 				if (dup->buffers[slot].dma_buf)
@@ -486,6 +511,7 @@ EXT_API int stile_queue(STile_t *dev, int id, void *mem, size_t bytesused, int f
 					sdmabuf_sync(dup->buffers[slot].dma_buf, 0);
 				dup->buffers[slot].bytesused = d - (uint8_t *)dup->buffers[slot].mem;
 				dup->buffers[slot].state = ready;
+				dup->nqueued--;
 				dup->writeid++;
 				dup->writeid %= dup->nbuffers;
 				dup->pending++;
