@@ -13,16 +13,32 @@
 #include <jansson.h>
 #endif
 
+#include "fastvideo.h"
 #include "log.h"
-#include "sdvb.h"
 
 #define MAX_BUFFER 4
 
 static const char sdvb_defaultdevice[] = "/dev/dvb/adapter0/demux0";
 
+typedef enum
+{
+	DVB_T,
+	DVB_S,
+	DVB_N,
+} DVB_TYPE_e;
+typedef struct DVBConfig_s DVBConfig_t;
+struct DVBConfig_s
+{
+	DeviceConf_t parent;
+	const char *device;
+	DVB_TYPE_e type;
+	uint16_t pid;
+};
+
 typedef struct DVB_s DVB_t;
 struct DVB_s
 {
+	DVBConfig_t *config;
 	int fd;
 	uint16_t pid;
 	uint32_t framesize;
@@ -30,19 +46,10 @@ struct DVB_s
 	int nbuffers;
 };
 
-EXT_API DVB_t *sdvb_create(const char *devicename, device_type_e type, DVBConfig_t *config)
-{
-	DVB_t *dev = NULL;
-	const char *device = devicename;
-	if (config && config->device)
-		device = config->device;
-	int fd = open(device, O_RDWR | O_NONBLOCK, 0);
-	if (fd > 0)
-		dev = sdvb_create2(fd, devicename, type, config);
-	return dev;
-}
+static int sdvb_loadjsonsettings(DVB_t *dev, void *jconfig);
+static int sdvb_loadjsonconfiguration(void *arg, void *entry);
 
-EXT_API DVB_t *sdvb_create2(int fd, const char *devicename, device_type_e type, DVBConfig_t *config)
+static DVB_t *sdvb_create2(int fd, const char *devicename, device_type_e type, DVBConfig_t *config)
 {
 	uint16_t pids[5] = {0};
 	if (ioctl(fd, DMX_GET_PES_PIDS, pids) != 0)
@@ -84,7 +91,19 @@ EXT_API DVB_t *sdvb_create2(int fd, const char *devicename, device_type_e type, 
 	return dev;
 }
 
-EXT_API int sdvb_requestbuffer(DVB_t *dev, enum buf_type_e t, ...)
+static DVB_t *sdvb_create(const char *devicename, device_type_e type, DVBConfig_t *config)
+{
+	DVB_t *dev = NULL;
+	const char *device = devicename;
+	if (config && config->device)
+		device = config->device;
+	int fd = open(device, O_RDWR | O_NONBLOCK, 0);
+	if (fd > 0)
+		dev = sdvb_create2(fd, devicename, type, config);
+	return dev;
+}
+
+static int sdvb_requestbuffer(DVB_t *dev, enum buf_type_e t, ...)
 {
 	va_list ap;
 	va_start(ap, t);
@@ -191,12 +210,12 @@ EXT_API int sdvb_requestbuffer(DVB_t *dev, enum buf_type_e t, ...)
 
 }
 
-EXT_API int sdvb_fd(DVB_t *dev, int writer)
+static int sdvb_fd(DVB_t *dev, int writer)
 {
 	return dev->fd;
 }
 
-EXT_API int sdvb_start(DVB_t *dev)
+static int sdvb_start(DVB_t *dev)
 {
 	if (ioctl(dev->fd, DMX_START, 0) != 0)
 		return -1;
@@ -204,7 +223,7 @@ EXT_API int sdvb_start(DVB_t *dev)
 	return 0;
 }
 
-EXT_API int sdvb_stop(DVB_t *dev)
+static int sdvb_stop(DVB_t *dev)
 {
 	if (ioctl(dev->fd, DMX_STOP, 0) != 0)
 		return -1;
@@ -212,7 +231,7 @@ EXT_API int sdvb_stop(DVB_t *dev)
 	return 0;
 }
 
-EXT_API int sdvb_dequeue(DVB_t *dev, void **mem, size_t *bytesused, int *flags)
+static int sdvb_dequeue(DVB_t *dev, void **mem, size_t *bytesused, int *flags)
 {
 	struct dmx_buffer buffer;
 	if (ioctl(dev->fd, DMX_DQBUF, &buffer) != 0)
@@ -228,7 +247,7 @@ EXT_API int sdvb_dequeue(DVB_t *dev, void **mem, size_t *bytesused, int *flags)
 	return buffer.index;
 }
 
-EXT_API int sdvb_queue(DVB_t *dev, int index, void *mem, size_t bytesused, int flags)
+static int sdvb_queue(DVB_t *dev, int index, void *mem, size_t bytesused, int flags)
 {
 	struct dmx_buffer buffer;
 	buffer.index = index;
@@ -238,13 +257,14 @@ EXT_API int sdvb_queue(DVB_t *dev, int index, void *mem, size_t bytesused, int f
 		return -1;
 	return 0;
 }
-EXT_API void sdvb_destroy(DVB_t *dev)
+
+static void sdvb_destroy(DVB_t *dev)
 {
 	close(dev->fd);
 	free(dev);
 }
 
-DeviceConf_t * sdvb_createconfig(const char *name)
+static DeviceConf_t * sdvb_createconfig(const char *name)
 {
 	DVBConfig_t *devconfig = NULL;
 	devconfig = calloc(1, sizeof(DVBConfig_t));
@@ -256,12 +276,12 @@ DeviceConf_t * sdvb_createconfig(const char *name)
 }
 
 #ifdef HAVE_JANSSON
-int sdvb_loadjsonsettings(DVB_t *dev, void *jconfig)
+static int sdvb_loadjsonsettings(DVB_t *dev, void *jconfig)
 {
 	return 0;
 }
 
-int sdvb_loadjsonconfiguration(void *arg, void *entry)
+static int sdvb_loadjsonconfiguration(void *arg, void *entry)
 {
 	json_t *jconfig = entry;
 
@@ -299,7 +319,7 @@ const FastVideoDevice_ops_t sdvb_ops = {
 	.createconfig = sdvb_createconfig,
 	.create = (FastVideoDevice_create_t)sdvb_create,
 	.duplicate = (FastVideoDevice_duplicate_t)NULL,
-	.loadsettings = (FastVideoDevice_loadsettings_t)sdvb_loadsettings,
+	.loadsettings = (FastVideoDevice_loadsettings_t)sdvb_loadjsonsettings,
 	.requestbuffer = (FastVideoDevice_requestbuffer_t)sdvb_requestbuffer,
 	.eventfd = (FastVideoDevice_eventfd_t)sdvb_fd,
 	.start = (FastVideoDevice_start_t)sdvb_start,
@@ -318,6 +338,6 @@ static void __attribute__ ((constructor)) sdvd_init()
 	_fastvideodevice_ops_append = dlsym(hdl, "fastvideodevice_ops_append");
 	if (_fastvideodevice_ops_append)
 	{
-		_fastvideodevice_ops_append(&sdvd_ops);
+		_fastvideodevice_ops_append(&sdvb_ops);
 	}
 }

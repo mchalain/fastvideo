@@ -19,7 +19,6 @@
 #include "sdrm.h"
 #include "segl.h"
 #include "sfile.h"
-#include "sdvb.h"
 #include "sconfig.h"
 #include "unixsocket.h"
 
