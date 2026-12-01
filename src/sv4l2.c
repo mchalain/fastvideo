@@ -2095,9 +2095,9 @@ static int _v4l2_loadjsoncontrols(V4L2_t *dev, json_t *controls)
 				index--;
 			}
 		}
+		if (json_array_size(controls) == 0)
+			return 0;
 	}
-	if (json_array_size(controls) == 0)
-		return 0;
 	_SV4L2_Setting_t setting;
 	setting.dev = dev;
 	setting.jconfig = controls;
