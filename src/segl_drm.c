@@ -214,8 +214,48 @@ static uint32_t find_crtc_for_connector(int fd, const drmModeRes *resources,
 	return -1;
 }
 
+#define SEGL_MANUAL_VREFRESH 60
+
+static int build_manual_mode(drmModeRes *resources, uint32_t width, uint32_t height, drmModeModeInfo *mode)
+{
+	if (width == 0 || height == 0 ||
+		width > UINT16_MAX - 160 || height > UINT16_MAX - 64)
+		return -1;
+	if ((resources->max_width && width > resources->max_width) ||
+		(resources->max_height && height > resources->max_height) ||
+		width < resources->min_width || height < resources->min_height)
+	{
+		err("segl: manual mode %ux%u out of the device limits %ux%u-%ux%u", width, height,
+			resources->min_width, resources->min_height, resources->max_width, resources->max_height);
+		return -1;
+	}
+	uint32_t htotal = width + 160;
+	/// vertical blanking: 460 us at least, 3 + 8 + 6 lines at least
+	uint32_t vblank = (uint64_t)460 * SEGL_MANUAL_VREFRESH * height / (1000000 - 460 * SEGL_MANUAL_VREFRESH) + 1;
+	if (vblank < 3 + 8 + 6)
+		vblank = 3 + 8 + 6;
+	uint32_t vtotal = height + vblank;
+
+	memset(mode, 0, sizeof(*mode));
+	mode->hdisplay = width;
+	mode->hsync_start = width + 48;
+	mode->hsync_end = width + 48 + 32;
+	mode->htotal = htotal;
+	mode->vdisplay = height;
+	mode->vsync_start = height + 3;
+	mode->vsync_end = height + 3 + 8;
+	mode->vtotal = vtotal;
+	mode->clock = ((uint64_t)htotal * vtotal * SEGL_MANUAL_VREFRESH + 999) / 1000; /// kHz
+	mode->vrefresh = SEGL_MANUAL_VREFRESH;
+	mode->flags = DRM_MODE_FLAG_PHSYNC | DRM_MODE_FLAG_NVSYNC;
+	mode->type = DRM_MODE_TYPE_USERDEF;
+	snprintf(mode->name, sizeof(mode->name), "%ux%u", width, height);
+	return 0;
+}
+
 static drmModeConnector *find_connector(int fd, drmModeRes *resources, uint32_t *width, uint32_t *height, drmModeModeInfo *mode, unsigned int *mode_id, int writeback)
 {
+	drmModeModeInfo manual_mode;
 	drmModeConnector *connector = NULL;
 	for (int i = 0; i < resources->count_connectors; i++)
 	{
@@ -247,6 +287,13 @@ static drmModeConnector *find_connector(int fd, drmModeRes *resources, uint32_t 
 				break;
 			}
 			current_mode = NULL;
+		}
+		if (current_mode == NULL && writeback && *width && *height &&
+			build_manual_mode(resources, *width, *height, &manual_mode) == 0)
+		{
+			current_mode = &manual_mode;
+			dbg("segl: manual mode %s %u kHz htotal %u vtotal %u", manual_mode.name,
+				manual_mode.clock, manual_mode.htotal, manual_mode.vtotal);
 		}
 		for (int j = 0; current_mode == NULL && j < connector->count_modes; j++)
 		{
