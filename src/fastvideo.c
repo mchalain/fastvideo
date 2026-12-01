@@ -11,12 +11,6 @@
 #include "fastvideo.h"
 #include "log.h"
 #include "daemonize.h"
-#include "sv4l2.h"
-#include "spassthrough.h"
-#include "sdrm.h"
-#include "segl.h"
-#include "sfile.h"
-#include "sdvb.h"
 #include "sconfig.h"
 
 #define MODE_DAEMONIZE 0x01
@@ -432,8 +426,6 @@ int main(int argc, char * const argv[])
 	FastVideoPipe_t *pipe = NULL;
 	const char *libraries[MAX_LIBRARIES];
 	int nlibraries = 0;
-
-	fastvideodevice_ops_append(&spassthrough_ops);
 
 	opterr = 0;
 	int opt;
