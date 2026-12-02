@@ -536,6 +536,7 @@ static const EGLint g_attributes[][21] = {
 struct
 {
 	uint32_t fourcc;
+	uint32_t otherfourcc;
 	const EGLint *attributes;
 } g_formats[] =
 {
@@ -545,6 +546,7 @@ struct
 	},
 	{
 		.fourcc = GBM_FORMAT_R8		,
+		.otherfourcc = FOURCC_GREY,
 		.attributes = g_attributes[1],
 	},
 	{
@@ -673,10 +675,12 @@ struct
 	},
 	{
 		.fourcc = GBM_FORMAT_RGB888	,
+		.otherfourcc = FOURCC_BGR3,
 		.attributes = g_attributes[1],
 	},
 	{
 		.fourcc = GBM_FORMAT_BGR888	,
+		.otherfourcc = FOURCC_RGB3,
 		.attributes = g_attributes[1],
 	},
 	{
@@ -701,6 +705,7 @@ struct
 	},
 	{
 		.fourcc = GBM_FORMAT_ABGR8888	,
+		.otherfourcc = FOURCC_RGBA,
 		.attributes = g_attributes[0],
 	},
 	{
@@ -769,32 +774,33 @@ static void *native_create(EGLConfig_t *config)
 	dbg("segl: backend %s", gbm_device_get_backend_name(gbm));
 
 	uint32_t defaultfourcc = 0;
-#if 0
-	/// The screen format doesn't depend on the texture format
-	uint32_t requestfourcc = config->parent.fourcc;
-#endif
 	uint32_t requestfourcc = FOURCC_XR24;
-#if 0
-	/// The screen may accept but the GPU may not accpet another value
 	if (config->transfer.fourcc)
 		requestfourcc = config->transfer.fourcc;
-#else
-	if (config->transfer.fourcc && requestfourcc != config->transfer.fourcc)
-		warn("segl: the gpu runs with %.4s format", (char*)&requestfourcc);
-#endif
 	uint32_t fourcc = 0;
+	/// the DRM name of the requested format, rendered by the GPU or not
+	uint32_t drmfourcc = 0;
 	dbg("segl: screen formats (search %.4s):", (char *)&requestfourcc);
 	for (int i = 0; i < sizeof(g_formats)/sizeof(*g_formats); i++)
 	{
 		int ret = gbm_device_is_format_supported(gbm, g_formats[i].fourcc,
 				GBM_BO_USE_SCANOUT | GBM_BO_USE_RENDERING | GBM_BO_USE_LINEAR);
+		if (requestfourcc &&
+			((requestfourcc == g_formats[i].fourcc) ||
+			(g_formats[i].otherfourcc && (requestfourcc == g_formats[i].otherfourcc))))
+			drmfourcc = g_formats[i].fourcc;
 		if (ret)
 		{
 			dbg("\t%.4s", (char *)&g_formats[i].fourcc);
 			if (!defaultfourcc)
 				defaultfourcc = g_formats[i].fourcc;
+			/// XR24 may be not the first entry but we prefer it than another
+			if (g_formats[i].fourcc == FOURCC_XR24)
+				defaultfourcc = g_formats[i].fourcc;
 		}
-		if (ret && requestfourcc && requestfourcc == g_formats[i].fourcc)
+		if (ret && requestfourcc &&
+			((requestfourcc == g_formats[i].fourcc) ||
+			(g_formats[i].otherfourcc && (requestfourcc == g_formats[i].otherfourcc))))
 			fourcc = g_formats[i].fourcc;
 	}
 	if (! fourcc)
