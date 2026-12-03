@@ -330,3 +330,41 @@ void fastclean(const char *dir, const char *keyname)
 {
 	_fastcontrols_prepare(dir, keyname, 1);
 }
+
+uint32_t fastvideo_fourccmatching(uint32_t fourcc, uint32_t *entry)
+{
+	struct fourccmatching_s
+	{
+		uint32_t entry;
+		uint32_t exit;
+	};
+	static struct fourccmatching_s match[] =
+	{
+		{ .entry = FOURCC_GREY	,.exit = FOURCC_R8	, },
+		{ .entry = FOURCC_R8	,.exit = FOURCC_GREY	, },
+		{ .entry = FOURCC_BGR3	,.exit = FOURCC_RG24	, },
+		{ .entry = FOURCC_RG24	,.exit = FOURCC_BGR3	, },
+		{ .entry = FOURCC_BG24	,.exit = FOURCC_RGB3	, },
+		{ .entry = FOURCC_RGB3	,.exit = FOURCC_BG24	, },
+		{ .entry = FOURCC_XB24	,.exit = FOURCC_AB24	, },
+		{ .entry = FOURCC_AB24	,.exit = FOURCC_RGB4	, },
+		{ .entry = FOURCC_RGB4	,.exit = FOURCC_XB24	, },
+		{ .entry = FOURCC_XR24	,.exit = FOURCC_AR24	, },
+		{ .entry = FOURCC_AR24	,.exit = FOURCC_BGR4	, },
+		{ .entry = FOURCC_BGR4	,.exit = FOURCC_XR24	, },
+	};
+	uint32_t exit = fourcc;
+	for (int i = 0; i < sizeof(match)/sizeof(*match); i++)
+	{
+		if (match[i].entry == fourcc)
+		{
+			exit = match[i].exit;
+			break;
+		}
+	}
+	if (*entry && exit == *entry)
+		return 0;
+	if (!*entry)
+		*entry = fourcc;
+	return exit;
+}

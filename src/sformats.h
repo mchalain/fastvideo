@@ -68,4 +68,6 @@
 
 #define BPP_TO_BYTE(_bpp)	(((_bpp) + 7) / 8)
 
+uint32_t fastvideo_fourccmatching(uint32_t fourcc, uint32_t *entry);
+
 #endif
