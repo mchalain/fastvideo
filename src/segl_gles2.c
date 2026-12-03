@@ -53,6 +53,8 @@ struct GLProgram_s
 	GL_Buffer_t *out;
 	uint32_t width;
 	uint32_t height;
+	EGLint surfacewidth;
+	EGLint surfaceheight;
 	uint32_t fourcc;
 	void *controls_data;
 	GLProgram_Uniform_t *controls;
@@ -796,10 +798,31 @@ static int _glprog_run(GLProgram_t *program, GL_Buffer_t *buffer, GLProgram_t *p
         	GLenum error = glCheckFramebufferStatus(GL_FRAMEBUFFER);
 		if (error != GL_FRAMEBUFFER_COMPLETE)
 			err("segl: framebuffer incomplet: %#xn", error);
+		/// the intermediate buffers have the size of the input
+		glViewport(0, 0, program->width, program->height);
+	}
+	else
+	{
+		/// the size of the output surface may differ from the input
+		if (program->surfacewidth == 0)
+		{
+			EGLDisplay display = eglGetCurrentDisplay();
+			EGLSurface surface = eglGetCurrentSurface(EGL_DRAW);
+			if (surface == EGL_NO_SURFACE ||
+				!eglQuerySurface(display, surface, EGL_WIDTH, &program->surfacewidth) ||
+				!eglQuerySurface(display, surface, EGL_HEIGHT, &program->surfaceheight) ||
+				program->surfacewidth <= 0 || program->surfaceheight <= 0)
+			{
+				program->surfacewidth = program->width;
+				program->surfaceheight = program->height;
+			}
+			dbg("segl: %s draws into %dx%d", program->config?program->config->name:"", program->surfacewidth, program->surfaceheight);
+		}
+		glViewport(0, 0, program->surfacewidth, program->surfaceheight);
 	}
 	glClear(GL_COLOR_BUFFER_BIT);
 
-	/// this is the camera texture and should be GL_TEXTURE0 (buffer->unit == 0)
+	/// this is the camera texture and should be GL_TEXTURE0
 	glActiveTexture(GL_TEXTURE0 + buffer->unit);
 	glBindTexture(buffer->textype, buffer->texture);
 	glUniform1i(buffer->loc, buffer->unit);
