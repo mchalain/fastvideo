@@ -38,7 +38,9 @@ struct Passthrough_s
 	int nbuffers;
 	void **mems;
 	int *dmabufs;
+	off_t *offsets;
 	size_t size;
+	int nsplits;
 	FrameBuffer_t *buffers;
 	FrameBuffer_t *curbuffer;
 	FrameBuffer_t *published;
@@ -122,6 +124,7 @@ EXT_API void *spassthrough_create(const char *devicename, device_type_e type, Pa
 	dev->completion_fd = -1;
 	dev->resize.numerator = 1;
 	dev->resize.denominator = 1;
+	dev->nsplits = 1;
 	dev->config = config;
 	dev->name = devicename;
 	dev->type = type;
@@ -180,6 +183,7 @@ EXT_API void *spassthrough_duplicate(Passthrough_t *dev, Passthrough_config_t **
 	memset(&dup->config->parent, 0, sizeof(dup->config->parent));
 	sconfig_mergedefinition(&dup->config->parent, &config->transfer);
 	sconfig_mergedefinition(&dup->config->parent, &config->parent);
+	dup->nsplits = config->parent.height / dup->config->parent.height;
 	if (dev->convert_ctx)
 	{
 		if (config->convert->fourcc_out != 0)
@@ -230,35 +234,38 @@ EXT_API int spassthrough_loadsettings(Passthrough_t *dev, void *configentry)
 #endif
 }
 
-static int _passthrough_createbuffers(Passthrough_t *dev, int nmems, void **mems, int *dmabufs, size_t size, int copy)
+static int _passthrough_createbuffers(Passthrough_t *dev, int nmems, void **mems, int *dmabufs, off_t *offsets, size_t size, int copy)
 {
 	int ret = 0;
-	dev->nbuffers = nmems;
-	dev->buffers = calloc(nmems, sizeof(*dev->buffers));
-	dev->size = size;
+	dev->nbuffers = nmems * dev->nsplits;
+	dev->buffers = calloc(dev->nbuffers, sizeof(*dev->buffers));
+	dev->size = size / dev->nsplits;
+	int nsplits = dev->nsplits;
 	void **tmems = NULL;
 	int *tdmabufs = NULL;
-	if (copy)
+	off_t *toffsets = NULL;
+	if (copy || nsplits > 1)
 	{
 		if (mems)
-			tmems = calloc(nmems, sizeof(*mems));
+			tmems = calloc(dev->nbuffers, sizeof(*mems));
 		if (dmabufs)
-			tdmabufs = calloc(nmems, sizeof(*dmabufs));
+			tdmabufs = calloc(dev->nbuffers, sizeof(*dmabufs));
+		toffsets = calloc(dev->nbuffers, sizeof(*offsets));
 	}
-	for (int i = 0; i < nmems; i++)
+	for (int i = 0; i < dev->nbuffers; i++)
 	{
 		if (copy)
 		{
 			if (dmabufs &&
-				(tdmabufs[i] = sdmabuf_create(spassthrough, size)) > 0)
+				(tdmabufs[i] = sdmabuf_create(spassthrough, dev->size)) > 0)
 			{
 				dmabufs = tdmabufs;
 				if (!tmems)
-					tmems = calloc(nmems, sizeof(*tmems));
-				tmems[i] = sdmabuf_map(tdmabufs[i], size, 1);
+					tmems = calloc(dev->nbuffers, sizeof(*tmems));
+				tmems[i] = sdmabuf_map(tdmabufs[i], dev->size, 1);
 				mems = tmems;
 			}
-			else if (mems && (tmems[i] = malloc(size)) != NULL)
+			else if (mems && (tmems[i] = malloc(dev->size)) != NULL)
 			{
 				mems = tmems;
 			}
@@ -273,29 +280,50 @@ static int _passthrough_createbuffers(Passthrough_t *dev, int nmems, void **mems
 				if (tmems)
 					free(tmems);
 				tmems = NULL;
+				free(toffsets);
+				toffsets = NULL;
 				size = 0;
 			}
+			offsets = toffsets;
+			/// for a copy we use the new buffers
+			nsplits = 1;
 		}
 		if (dmabufs)
-			dev->buffers[i].dma_buf = dmabufs[i];
+			dev->buffers[i].dma_buf = dmabufs[i / nsplits];
 		if (mems)
-			dev->buffers[i].mem = mems[i];
+			dev->buffers[i].mem = mems[i / nsplits];
 		dev->buffers[i].id = i;
-		dev->buffers[i].size = size;
+		dev->buffers[i].size = dev->size;
+		dev->buffers[i].map_offset = (i % nsplits) * dev->size;
+		if (offsets)
+			dev->buffers[i].map_offset += offsets[i / nsplits];
 		/// spassthrough doesn't manage multiplanar buffer
 		if (dev->config->parent.stride)
 			dev->buffers[i].strides[0] = dev->config->parent.stride;
 		else if (dev->config->parent.height)
-			dev->buffers[i].strides[0] = size / dev->config->parent.height;
+			dev->buffers[i].strides[0] = dev->size / dev->config->parent.height;
 		else
-			dev->buffers[i].strides[0] = size;
+			dev->buffers[i].strides[0] = dev->size;
+		if (tdmabufs)
+			tdmabufs[i] = dev->buffers[i].dma_buf;
+		if (tmems)
+			tmems[i] = dev->buffers[i].mem;
+		if (toffsets)
+			toffsets[i] = dev->buffers[i].map_offset;
 	}
 	if (!ret)
 	{
-		dbg("spassthrough: %d %s buffers allocation %s", nmems, (dmabufs)?"dma":"mem", copy?"with copy":"");
+		dbg("spassthrough: %d %s buffers allocation %s", dev->nbuffers, (dmabufs)?"dma":"mem", copy?"with copy":"");
 	}
 	dev->mems = mems;
 	dev->dmabufs = dmabufs;
+	dev->offsets = offsets;
+	if (tmems)
+		dev->mems = tmems;
+	if (tdmabufs)
+		dev->dmabufs = tdmabufs;
+	if (toffsets)
+		dev->offsets = toffsets;
 	return ret;
 }
 
@@ -332,13 +360,14 @@ EXT_API int spassthrough_requestbuffer(Passthrough_t *dev, enum buf_type_e t, ..
 			int ntargets = va_arg(ap, int);
 			void **targets = va_arg(ap, void **);
 			size_t size = va_arg(ap, size_t);
+			off_t *offsets = va_arg(ap, off_t *);
 			ret = 0;
 			if (dev->buffers == NULL)
-				_passthrough_createbuffers(dev, ntargets, targets, NULL, size, 0);
+				_passthrough_createbuffers(dev, ntargets, targets, NULL, offsets, size, 0);
 			size *= dev->resize.numerator;
 			size /= dev->resize.denominator;
 			if (dev->dup &&
-				_passthrough_createbuffers(dev->dup, ntargets, targets, NULL, size,
+				_passthrough_createbuffers(dev->dup, ntargets, targets, NULL, offsets, size,
 					(dev->config->mode & MODE_COPY)) < 0)
 			{
 				ret = -1;
@@ -359,18 +388,21 @@ EXT_API int spassthrough_requestbuffer(Passthrough_t *dev, enum buf_type_e t, ..
 			int *ntargets = va_arg(ap, int *);
 			void ***targets = va_arg(ap, void ***);
 			size_t *size = va_arg(ap, size_t *);
+			off_t **offsets = va_arg(ap, off_t **);
 			if (ntargets != NULL)
 				*ntargets = dev->nbuffers;
 			if (targets != NULL)
 			{
 				*targets = dev->mems;
 			}
+			if (offsets != NULL)
+				*offsets = dev->offsets;
 			if (size != NULL)
 				*size = dev->size;
 			ret = 0;
 			if (dev->type != device_input && dev->branch.dev)
 			{
-				dev->branch.ops->requestbuffer(dev->branch.dev, buf_type_memory, dev->nbuffers, dev->mems, dev->size, NULL);
+				dev->branch.ops->requestbuffer(dev->branch.dev, buf_type_memory, dev->nbuffers, dev->mems, dev->size, dev->offsets, NULL);
 			}
 		}
 		break;
@@ -379,9 +411,10 @@ EXT_API int spassthrough_requestbuffer(Passthrough_t *dev, enum buf_type_e t, ..
 			int ntargets = va_arg(ap, int);
 			int *targets = va_arg(ap, int *);
 			size_t size = va_arg(ap, size_t);
+			off_t *offsets = va_arg(ap, off_t *);
 			ret = 0;
 			if (dev->buffers == NULL)
-				_passthrough_createbuffers(dev, ntargets, NULL, targets, size, 0);
+				_passthrough_createbuffers(dev, ntargets, NULL, targets, offsets, size, 0);
 			for (int i = 0; i < ntargets; i++)
 			{
 				dev->buffers[i].mem = sdmabuf_map(dev->buffers[i].dma_buf, size, 0); /// the write argument should be 0
@@ -402,7 +435,7 @@ EXT_API int spassthrough_requestbuffer(Passthrough_t *dev, enum buf_type_e t, ..
 			size *= dev->resize.numerator;
 			size /= dev->resize.denominator;
 			if (dev->dup &&
-				_passthrough_createbuffers(dev->dup, ntargets, NULL, targets, size,
+				_passthrough_createbuffers(dev->dup, ntargets, NULL, targets, offsets, size,
 					(dev->config->mode & MODE_COPY)) < 0)
 			{
 				ret = -1;
@@ -423,18 +456,21 @@ EXT_API int spassthrough_requestbuffer(Passthrough_t *dev, enum buf_type_e t, ..
 			int *ntargets = va_arg(ap, int *);
 			int **targets = va_arg(ap, int **);
 			size_t *size = va_arg(ap, size_t *);
+			off_t **offsets = va_arg(ap, off_t **);
 			if (ntargets != NULL)
 				*ntargets = dev->nbuffers;
 			if (targets != NULL)
 			{
 				*targets = dev->dmabufs;
 			}
+			if (offsets != NULL)
+				*offsets = dev->offsets;
 			if (size != NULL)
 				*size = dev->size;
 			ret = 0;
 			if (dev->type != device_input && dev->branch.dev)
 			{
-				dev->branch.ops->requestbuffer(dev->branch.dev, buf_type_dmabuf, dev->nbuffers, dev->dmabufs, dev->size, NULL);
+				dev->branch.ops->requestbuffer(dev->branch.dev, buf_type_dmabuf, dev->nbuffers, dev->dmabufs, dev->size, dev->offsets, NULL);
 			}
 		}
 		break;
@@ -510,7 +546,12 @@ static int _passthrough_wait(Passthrough_t *dev, FrameBuffer_t *buffer)
 
 static int _passthrough_partsqueued(Passthrough_t *dup, int id)
 {
-	return (dup->buffers[id].state == queued);
+	for (int j = 0; j < dup->nsplits; j++)
+	{
+		if (dup->buffers[id * dup->nsplits + j].state != queued)
+			return 0;
+	}
+	return 1;
 }
 
 static void _passthrough_wakeup(Passthrough_t *dev)
@@ -542,7 +583,7 @@ EXT_API int spassthrough_dequeue_input(Passthrough_t *dev, void **mem, size_t *b
 	if (bytesused)
 		*bytesused = (buffer->bytesused * dev->resize.numerator) / dev->resize.denominator;
 	if (mem)
-		*mem = buffer->mem;
+		*mem = (char *)buffer->mem + buffer->map_offset;
 	if (flags)
 		*flags = buffer->flags;
 	buffer->state = dequeued;
@@ -573,43 +614,56 @@ EXT_API int spassthrough_queue_input(Passthrough_t *dev, int index, void *mem, s
 static int _passthrough_publish(Passthrough_t *dev, FrameBuffer_t *buffer)
 {
 	Passthrough_t *dup = dev->dup;
-	if (buffer->id >= dup->nbuffers)
+	int nsplits = dup->nsplits;
+	if ((buffer->id + 1) * nsplits > dup->nbuffers)
 	{
 		err("spassthrough: buffers bad configuration");
 		return -1;
 	}
-	FrameBuffer_t *dupbuffer = &dup->buffers[buffer->id];
-	if (dupbuffer->state != queued)
+	for (int j = 0; j < nsplits; j++)
 	{
-		spassthrough_dbg("spassthrough: input buffer %d not queued", buffer->id);
-		errno = EAGAIN;
-		return -1;
+		if (dup->buffers[buffer->id * nsplits + j].state != queued)
+		{
+			spassthrough_dbg("spassthrough: part %d of buffer %d not queued", j, buffer->id);
+			errno = EAGAIN;
+			return -1;
+		}
 	}
-	if (dev->copy)
-		dupbuffer->bytesused = _passthrough_copy(dev, buffer, dupbuffer, buffer->bytesused);
-	else
+	size_t partsize = buffer->bytesused / nsplits;
+	for (int j = 0; j < nsplits; j++)
 	{
-		if (buffer->mem)
-			dupbuffer->mem = buffer->mem;
-		dupbuffer->dma_buf = buffer->dma_buf;
-		dupbuffer->bytesused = buffer->bytesused;
-	}
-	dupbuffer->flags = buffer->flags;
-	dupbuffer->state = ready;
+		FrameBuffer_t *part = &dup->buffers[buffer->id * nsplits + j];
+		if (dev->copy)
+		{
+			FrameBuffer_t src = *buffer;
+			if (src.mem)
+				src.mem = (char *)buffer->mem + j * partsize;
+			part->bytesused = _passthrough_copy(dev, &src, part, partsize);
+		}
+		else
+		{
+			if (buffer->mem)
+				part->mem = buffer->mem;
+			part->dma_buf = buffer->dma_buf;
+			part->bytesused = partsize;
+		}
+		part->flags = buffer->flags;
+		part->state = ready;
 
-	dupbuffer->next = NULL;
-	if (dup->curbuffer == NULL)
-		dup->curbuffer = dupbuffer;
-	else
-	{
-		FrameBuffer_t *last = dup->curbuffer;
-		while (last->next) last = last->next;
-		last->next = dupbuffer;
+		part->next = NULL;
+		if (dup->curbuffer == NULL)
+			dup->curbuffer = part;
+		else
+		{
+			FrameBuffer_t *last = dup->curbuffer;
+			while (last->next) last = last->next;
+			last->next = part;
+		}
 	}
 	if (dup->completion_fd >= 0)
 	{
-		uint64_t one = 1;
-		(void)write(dup->completion_fd, &one, sizeof(one));
+		uint64_t n = nsplits;
+		(void)write(dup->completion_fd, &n, sizeof(n));
 	}
 	return 0;
 }
