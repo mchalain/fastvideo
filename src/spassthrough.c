@@ -20,6 +20,7 @@
 static const char _spassthroughdir[] = "/tmp/fastvideo.spassthrough";
 static const char spassthrough[] = "spassthrough";
 static int spassthrough_loadjsonsettings(Passthrough_t *dev, void *entry);
+static int _passthrough_setflags(Passthrough_t *dev, FrameBuffer_t *buffer, int split);
 
 #define MODE_SHOOT 0x01
 #define MODE_SHOOTING 0x10
@@ -53,6 +54,7 @@ struct Passthrough_s
 		const FastVideoDevice_ops_t *ops;
 	} branch;
 	size_t (*copy)(void *, const char *const , char *, size_t, size_t);
+	int (*setflags)(Passthrough_t *, FrameBuffer_t *, int);
 	void *convert_ctx;
 	struct{
 		unsigned int numerator;
@@ -62,6 +64,8 @@ struct Passthrough_s
 	uint32_t periodic;
 	int completion_fd;
 };
+
+static int (*g_passthrough_setflags)(Passthrough_t *, FrameBuffer_t *, int) = _passthrough_setflags;
 
 static FastVideoList_t *g_Converts = NULL;
 void spassthrough_convert_append(Convert_t *convert)
@@ -141,6 +145,7 @@ EXT_API void *spassthrough_create(const char *devicename, device_type_e type, Pa
 		dev->controls->state = 0;
 	else
 		err("spassthrough: controls disabled");
+	dev->setflags = g_passthrough_setflags;
 	if (config && config->convert)
 	{
 
@@ -618,6 +623,11 @@ EXT_API int spassthrough_queue_input(Passthrough_t *dev, int index, void *mem, s
 	return 0;
 }
 
+static int _passthrough_setflags(Passthrough_t *dev, FrameBuffer_t *buffer, int j)
+{
+	return buffer->flags;
+}
+
 static int _passthrough_publish(Passthrough_t *dev, FrameBuffer_t *buffer)
 {
 	Passthrough_t *dup = dev->dup;
@@ -654,7 +664,7 @@ static int _passthrough_publish(Passthrough_t *dev, FrameBuffer_t *buffer)
 			part->dma_buf = buffer->dma_buf;
 			part->bytesused = partsize;
 		}
-		part->flags = buffer->flags;
+		part->flags = dev->setflags(dev, buffer, j);
 		part->state = ready;
 
 		part->next = NULL;
