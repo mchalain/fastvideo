@@ -33,6 +33,7 @@ struct Passthrough_s
 	device_type_e type;
 	Passthrough_config_t *config;
 	Passthrough_t *dup;
+	Passthrough_t *parent;
 	const char *name;
 	int nbuffers;
 	void **mems;
@@ -40,6 +41,8 @@ struct Passthrough_s
 	size_t size;
 	FrameBuffer_t *buffers;
 	FrameBuffer_t *curbuffer;
+	FrameBuffer_t *published;
+	int waiting;
 	int state;
 	struct
 	{
@@ -139,7 +142,7 @@ EXT_API void *spassthrough_create(const char *devicename, device_type_e type, Pa
 	{
 
 		if (config->convert->fourcc_in && config->convert->fourcc_in != config->parent.fourcc)
-			err("spassthrough: convertion bad %.4s format", &config->parent.fourcc);
+			err("spassthrough: convertion bad %.4s format", (char *)&config->parent.fourcc);
 		else
 		{
 			dev->convert_ctx = config->convert->ops.create(config);
@@ -170,6 +173,7 @@ EXT_API void *spassthrough_duplicate(Passthrough_t *dev, Passthrough_config_t **
 	dup->resize.numerator = 1;
 	dup->resize.denominator = 1;
 	dup->dup = NULL;
+	dup->parent = dev;
 	dev->dup = dup;
 	*pconfig = dup->config = malloc(sizeof(*dev->config));
 	memmove(dup->config, config, sizeof(*dev->config));
@@ -224,12 +228,6 @@ EXT_API int spassthrough_loadsettings(Passthrough_t *dev, void *configentry)
 #else
 	return 0;
 #endif
-}
-
-static void buffer_linkring(FrameBuffer_t *buffers, int n)
-{
-	for (int i = 0; i < n; i++)
-		buffers[i].next = &buffers[(i + 1) % n];
 }
 
 static int _passthrough_createbuffers(Passthrough_t *dev, int nmems, void **mems, int *dmabufs, size_t size, int copy)
@@ -327,29 +325,16 @@ EXT_API int spassthrough_requestbuffer(Passthrough_t *dev, enum buf_type_e t, ..
 	}
 	va_list ap;
 	va_start(ap, t);
-	/**
-	 * currently spassthrough works as a slave for device_output (main dev)
-	 * and as master for device_input (dup dev)
-	 */
 	switch (t)
 	{
 		case buf_type_memory:
 		{
-			/**
-			 * for device_output (main dev)
-			 */
 			int ntargets = va_arg(ap, int);
 			void **targets = va_arg(ap, void **);
 			size_t size = va_arg(ap, size_t);
-			/**
-			 * We need buffers in the first dev to allow the DRYRUN state.
-			 */
 			ret = 0;
 			if (dev->buffers == NULL)
 				_passthrough_createbuffers(dev, ntargets, targets, NULL, size, 0);
-			/**
-			 * create buffers for the output dev
-			 */
 			size *= dev->resize.numerator;
 			size /= dev->resize.denominator;
 			if (dev->dup &&
@@ -369,9 +354,6 @@ EXT_API int spassthrough_requestbuffer(Passthrough_t *dev, enum buf_type_e t, ..
 		break;
 		case (buf_type_memory_master):
 		{
-			/**
-			 * device_input (dup dev)
-			 */
 			if (!dev->buffers || !dev->mems)
 				break;
 			int *ntargets = va_arg(ap, int *);
@@ -474,7 +456,7 @@ EXT_API int spassthrough_start(Passthrough_t *dev)
 {
 	if (dev->completion_fd < 0)
 	{
-		dev->completion_fd = eventfd(0, EFD_NONBLOCK);
+		dev->completion_fd = eventfd(0, EFD_NONBLOCK | EFD_SEMAPHORE);
 		if (dev->completion_fd < 0)
 			warn("spassthrough: %s eventfd creation failed %m, falling back to unconditional polling",
 				dev->config->parent.name);
@@ -487,10 +469,9 @@ EXT_API int spassthrough_start(Passthrough_t *dev)
 			dev->buffers[i].state = dequeued;
 	}
 	if (dev->type == device_input)
-	{
-		buffer_linkring(dev->buffers, dev->nbuffers);
-		dev->curbuffer = &dev->buffers[0];
-	}
+		dev->curbuffer = NULL;
+	dev->published = NULL;
+	dev->waiting = 0;
 	if (dev->copy && dev->dup->buffers[0].size == 0)
 	{
 		/// disable copy mode on buffer allocation error
@@ -514,17 +495,49 @@ EXT_API int spassthrough_stop(Passthrough_t *dev)
 	return 0;
 }
 
+static int _passthrough_wait(Passthrough_t *dev, FrameBuffer_t *buffer)
+{
+	spassthrough_dbg("spassthrough: buffer %d waits for its parts", buffer->id);
+	if (dev->completion_fd >= 0)
+	{
+		uint64_t val;
+		while (read(dev->completion_fd, &val, sizeof(val)) == sizeof(val));
+		dev->waiting = 1;
+	}
+	errno = EAGAIN;
+	return -1;
+}
+
+static int _passthrough_partsqueued(Passthrough_t *dup, int id)
+{
+	return (dup->buffers[id].state == queued);
+}
+
+static void _passthrough_wakeup(Passthrough_t *dev)
+{
+	if (!dev->waiting || dev->curbuffer == NULL ||
+		!_passthrough_partsqueued(dev->dup, dev->curbuffer->id))
+		return;
+	dev->waiting = 0;
+	uint64_t n = 0;
+	for (FrameBuffer_t *buffer = dev->curbuffer; buffer; buffer = buffer->next)
+		n++;
+	if (dev->completion_fd >= 0)
+		(void)write(dev->completion_fd, &n, sizeof(n));
+}
+
 EXT_API int spassthrough_dequeue_input(Passthrough_t *dev, void **mem, size_t *bytesused, int *flags)
 {
 	FrameBuffer_t *buffer = dev->curbuffer;
-	if (buffer->state != ready)
+	if (buffer == NULL || buffer->state != ready)
 	{
-		spassthrough_dbg("spassthrough: dequeue input buffer %d not ready", buffer->id);
+		if (buffer) {spassthrough_dbg("spassthrough: dequeue input buffer %d not ready", buffer->id);}
 		errno = EAGAIN;
 		return -1;
 	}
 	spassthrough_dbg("spassthrough: dequeue input buffer %d", buffer->id);
 	dev->curbuffer = buffer->next;
+	buffer->next = NULL;
 
 	if (bytesused)
 		*bytesused = (buffer->bytesused * dev->resize.numerator) / dev->resize.denominator;
@@ -552,6 +565,52 @@ EXT_API int spassthrough_queue_input(Passthrough_t *dev, int index, void *mem, s
 	}
 	buffer->state = queued;
 	spassthrough_dbg("spassthrough:   queue input buffer %d", buffer->id);
+	if (dev->parent)
+		_passthrough_wakeup(dev->parent);
+	return 0;
+}
+
+static int _passthrough_publish(Passthrough_t *dev, FrameBuffer_t *buffer)
+{
+	Passthrough_t *dup = dev->dup;
+	if (buffer->id >= dup->nbuffers)
+	{
+		err("spassthrough: buffers bad configuration");
+		return -1;
+	}
+	FrameBuffer_t *dupbuffer = &dup->buffers[buffer->id];
+	if (dupbuffer->state != queued)
+	{
+		spassthrough_dbg("spassthrough: input buffer %d not queued", buffer->id);
+		errno = EAGAIN;
+		return -1;
+	}
+	if (dev->copy)
+		dupbuffer->bytesused = _passthrough_copy(dev, buffer, dupbuffer, buffer->bytesused);
+	else
+	{
+		if (buffer->mem)
+			dupbuffer->mem = buffer->mem;
+		dupbuffer->dma_buf = buffer->dma_buf;
+		dupbuffer->bytesused = buffer->bytesused;
+	}
+	dupbuffer->flags = buffer->flags;
+	dupbuffer->state = ready;
+
+	dupbuffer->next = NULL;
+	if (dup->curbuffer == NULL)
+		dup->curbuffer = dupbuffer;
+	else
+	{
+		FrameBuffer_t *last = dup->curbuffer;
+		while (last->next) last = last->next;
+		last->next = dupbuffer;
+	}
+	if (dup->completion_fd >= 0)
+	{
+		uint64_t one = 1;
+		(void)write(dup->completion_fd, &one, sizeof(one));
+	}
 	return 0;
 }
 
@@ -565,6 +624,22 @@ EXT_API int spassthrough_dequeue_output(Passthrough_t *dev, void **mem, size_t *
 		errno = EAGAIN;
 		return -1;
 	}
+	if (dev->dup && (!(state & MODE_DRYRUN) || dev->published == buffer))
+	{
+		if (dev->published != buffer)
+		{
+			/// the parts of the previous use of this buffer are still read
+			if (!_passthrough_partsqueued(dev->dup, buffer->id))
+				return _passthrough_wait(dev, buffer);
+			if (_passthrough_publish(dev, buffer) < 0)
+				return -1;
+			dev->published = buffer;
+		}
+		/// without copy dequeue must wait all parts sending
+		if (!dev->copy && !_passthrough_partsqueued(dev->dup, buffer->id))
+			return _passthrough_wait(dev, buffer);
+		dev->published = NULL;
+	}
 	spassthrough_dbg("spassthrough: dequeue output buffer %d", buffer->id);
 	if (dev->branch.dev && dev->state & MODE_TEE)
 	{
@@ -575,23 +650,6 @@ EXT_API int spassthrough_dequeue_output(Passthrough_t *dev, void **mem, size_t *
 		warn("spassthrough: shoot off %p", dev->dup);
 		dev->state |= MODE_DRYRUN;
 		dev->state &= ~MODE_SHOOTING;
-	}
-	if (dev->dup && !(state & MODE_DRYRUN))
-	{
-		FrameBuffer_t *dupbuffer = (FrameBuffer_t *)dev->dup->curbuffer;
-		if (dupbuffer->state != queued)
-		{
-			dbg("spassthrough: set input buffer %d %s", buffer->id, (dupbuffer->state == dequeued)?"not queued":"already ready");
-			errno = EAGAIN;
-			return -1;
-		}
-		dupbuffer->flags = buffer->flags;
-		dupbuffer->state = ready;
-		if (dev->dup->completion_fd >= 0)
-		{
-			uint64_t one = 1;
-			(void)write(dev->dup->completion_fd, &one, sizeof(one));
-		}
 	}
 	if (bytesused)
 		*bytesused = (buffer->bytesused * dev->resize.numerator) / dev->resize.denominator;
@@ -649,21 +707,9 @@ EXT_API int spassthrough_queue_output(Passthrough_t *dev, int index, void *mem, 
 		buffer->mem = mem;
 	if (bytesused == 0)
 		bytesused = buffer->size;
-	if (dev->dup && !(dev->state & MODE_DRYRUN))
-	{
-		FrameBuffer_t *dupbuffer = (FrameBuffer_t *)dev->dup->curbuffer;
-		if (dupbuffer == NULL)
-		{
-			err("spassthrough: buffers bad configuration");
-			return -1;
-		}
-		bytesused = _passthrough_copy(dev, buffer, dupbuffer, bytesused);
-		dupbuffer->bytesused = bytesused;
-	}
 	buffer->bytesused = bytesused;
 	buffer->flags = flags;
 	buffer->state = ready;
-	/** insert into fifo **/
 	buffer->next = NULL;
 	if (dev->curbuffer == NULL)
 		dev->curbuffer = buffer;
@@ -673,7 +719,7 @@ EXT_API int spassthrough_queue_output(Passthrough_t *dev, int index, void *mem, 
 		while (curbuffer->next) curbuffer = curbuffer->next;
 		curbuffer->next = buffer;
 	}
-	if (dev->completion_fd >= 0)
+	if (dev->completion_fd >= 0 && !dev->waiting)
 	{
 		uint64_t one = 1;
 		(void)write(dev->completion_fd, &one, sizeof(one));
