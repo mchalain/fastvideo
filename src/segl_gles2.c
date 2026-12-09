@@ -51,10 +51,12 @@ struct GLProgram_s
 	GLuint vertexBufferObject[3];
 	int lasttextureid;
 	GL_Buffer_t *out;
+	/// size of the input texture
 	uint32_t width;
 	uint32_t height;
-	EGLint surfacewidth;
-	EGLint surfaceheight;
+	/// size of the drawn image
+	uint32_t outwidth;
+	uint32_t outheight;
 	uint32_t fourcc;
 	void *controls_data;
 	GLProgram_Uniform_t *controls;
@@ -584,6 +586,11 @@ static GL_Buffer_t *_glbuffer_createout(GLProgram_t *program, const char *name)
 {
 	uint32_t width = program->width;
 	uint32_t height = program->height;
+	if (program->outwidth)
+	{
+		width = program->outwidth;
+		height = program->outheight;
+	}
 	GLenum textype = GL_TEXTURE_2D;
 	GLuint fbo;
 	GLuint texture = 0;
@@ -798,28 +805,29 @@ static int _glprog_run(GLProgram_t *program, GL_Buffer_t *buffer, GLProgram_t *p
         	GLenum error = glCheckFramebufferStatus(GL_FRAMEBUFFER);
 		if (error != GL_FRAMEBUFFER_COMPLETE)
 			err("segl: framebuffer incomplet: %#xn", error);
-		/// the intermediate buffers have the size of the input
-		glViewport(0, 0, program->width, program->height);
+		/// intermediate buffers have the input size, the output buffer the transfer size
+		if (program->outwidth == 0)
+		{
+			program->outwidth = program->width;
+			program->outheight = program->height;
+		}
 	}
-	else
+	else if (program->outwidth == 0)
 	{
 		/// the size of the output surface may differ from the input
-		if (program->surfacewidth == 0)
+		EGLDisplay display = eglGetCurrentDisplay();
+		EGLSurface surface = eglGetCurrentSurface(EGL_DRAW);
+		if (surface == EGL_NO_SURFACE ||
+			!eglQuerySurface(display, surface, EGL_WIDTH, &program->outwidth) ||
+			!eglQuerySurface(display, surface, EGL_HEIGHT, &program->outheight) ||
+			program->outwidth <= 0 || program->outheight <= 0)
 		{
-			EGLDisplay display = eglGetCurrentDisplay();
-			EGLSurface surface = eglGetCurrentSurface(EGL_DRAW);
-			if (surface == EGL_NO_SURFACE ||
-				!eglQuerySurface(display, surface, EGL_WIDTH, &program->surfacewidth) ||
-				!eglQuerySurface(display, surface, EGL_HEIGHT, &program->surfaceheight) ||
-				program->surfacewidth <= 0 || program->surfaceheight <= 0)
-			{
-				program->surfacewidth = program->width;
-				program->surfaceheight = program->height;
-			}
-			dbg("segl: %s draws into %dx%d", program->config?program->config->name:"", program->surfacewidth, program->surfaceheight);
+			program->outwidth = program->width;
+			program->outheight = program->height;
 		}
-		glViewport(0, 0, program->surfacewidth, program->surfaceheight);
+		dbg("segl: %s draws into %dx%d", program->config?program->config->name:"", program->surfacewidth, program->surfaceheight);
 	}
+	glViewport(0, 0, program->outwidth, program->outheight);
 	glClear(GL_COLOR_BUFFER_BIT);
 
 	/// this is the camera texture and should be GL_TEXTURE0
