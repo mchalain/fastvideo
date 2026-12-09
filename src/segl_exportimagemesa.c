@@ -158,8 +158,13 @@ static int _egl_export_setbuffer(void *arg, GLBuffer_t *buffer)
 //		err("segl: exported format not aligned");
 	if (ctx->config->parent.fourcc && ctx->config->parent.fourcc != fourcc)
 	{
-		err("segl: requests %.4s, obtains %.4s", (char *)&ctx->config->parent.fourcc, (char *)&fourcc);
-		return -1;
+		uint32_t orig = 0;
+		while ((fourcc = fastvideo_fourccmatching(fourcc, &orig)) && ctx->config->parent.fourcc != fourcc)
+		if (fourcc == 0)
+		{
+			err("segl: requests %.4s, obtains %.4s", (char *)&ctx->config->parent.fourcc, (char *)&fourcc);
+			return -1;
+		}
 	}
 
 	dbg("segl: export format modifier %.4s, %#"PRIx64"", (char *)&fourcc, modifiers[0]);
