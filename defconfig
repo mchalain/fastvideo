@@ -14,5 +14,9 @@ SDRM_DISABLE_WRITEBACK=n
 SDRM_FASTER_TRANSFER=y
 
 SEGL_DRM_DISABLE_ATOMIC_COMMIT=n
+# without FASTGPU set current context for each buffers
+# This allows to pipe several egl plugins
+# but reduce the performances
+SEGL_FASTGPU=n
 
 SPASSTHROUGH_ASYNCHRO=n

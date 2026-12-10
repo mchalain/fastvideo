@@ -179,6 +179,14 @@ static int _egl_configinfo(EGLDisplay eglDisplay, EGLConfig eglConfig)
 }
 #endif
 
+static void _egl_makecurrent(EGL_t *dev)
+{
+	if (eglGetCurrentContext() == dev->eglcontext)
+		return;
+	if (!eglMakeCurrent(dev->egldisplay, dev->eglsurface, dev->eglsurface, dev->eglcontext))
+		err("segl: %s make current error %#x", dev->config->parent.name, eglGetError());
+}
+
 static EGL_t *_egl_create(const char *devicename, device_type_e type, EGLConfig_t *config)
 {
 	uint32_t width = config->parent.width;
@@ -480,6 +488,7 @@ static int texture_frommem(EGL_t *dev, GLBuffer_t *buffer, void *mem, size_t siz
 static int segl_requestbuffer_output(EGL_t *dev, enum buf_type_e t, va_list ap)
 {
 	int ret = -1;
+	_egl_makecurrent(dev);
 	switch (t)
 	{
 		case buf_type_dmabuf:
@@ -649,6 +658,7 @@ EXT_API EGL_t *segl_duplicate(EGL_t *dev, EGLConfig_t **pconfig)
 	dup->export = _exports[0];
 	if (dup->config->export)
 		dup->export = dup->config->export;
+	_egl_makecurrent(dev);
 	dup->export_ctx = dup->export->create(dup, dev->egldisplay, dev->eglcontext);
 	if (!dup->export_ctx)
 	{
@@ -692,9 +702,8 @@ EXT_API int segl_start(EGL_t *dev)
 	GL_Buffer_t *out = NULL;
 	if (dev->dup)
 		out = dev->dup->export->out(dev->dup->export_ctx);
+	_egl_makecurrent(dev);
 	dev->program_ops->setup(dev->programs, out);
-
-	eglMakeCurrent(dev->egldisplay, dev->eglsurface, dev->eglsurface, dev->eglcontext);
 	dev->curbufferid = -1;
 	return 0;
 }
@@ -733,6 +742,9 @@ EXT_API int segl_queue(EGL_t *dev, int id, void *mem, size_t bytesused, int flag
 	if (flags & FB_FLAGS_MODIFIER)
 		buffer->modifiers = dev->config->parent.modifiers;
 
+#ifndef SEGL_FASTGPU
+	_egl_makecurrent(dev);
+#endif
 	dev->program_ops->run(dev->programs, buffer->private);
 	errno = 0;
 	if (eglSwapBuffers(dev->egldisplay, dev->eglsurface) == EGL_FALSE)
@@ -794,6 +806,9 @@ EXT_API int segl_dequeue(EGL_t *dev, void **mem, size_t *bytesused, int *flags)
 	}
 	dev->curbufferid = -1;
 	GLBuffer_t *buffer = &dev->buffers[id];
+#ifndef SEGL_FASTGPU
+	_egl_makecurrent(dev);
+#endif
 	dev->program_ops->stop(dev->programs, buffer->private);
 	if (dev->native->sync(dev->native_ctx) < 0)
 		return -1;
@@ -829,6 +844,7 @@ GLProgram_t *segl_program(EGL_t *dev)
 
 EXT_API void segl_destroy(EGL_t *dev)
 {
+	_egl_makecurrent(dev);
 	if (dev->type != device_input)
 	{
 		dev->program_ops->destroy(dev->programs);
