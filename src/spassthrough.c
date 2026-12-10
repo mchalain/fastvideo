@@ -506,8 +506,11 @@ EXT_API int spassthrough_start(Passthrough_t *dev)
 	{
 		dev->completion_fd = eventfd(0, EFD_NONBLOCK | EFD_SEMAPHORE);
 		if (dev->completion_fd < 0)
-			warn("spassthrough: %s eventfd creation failed %m, falling back to unconditional polling",
+		{
+			err("spassthrough: %s eventfd creation failed %m, falling back to unconditional polling",
 				dev->config->parent.name);
+			return -1;
+		}
 	}
 	for (int i = 0; i < dev->nbuffers; i++)
 	{
@@ -589,8 +592,10 @@ EXT_API int spassthrough_dequeue_input(Passthrough_t *dev, void **mem, size_t *b
 		return -1;
 	}
 	spassthrough_dbg("spassthrough: dequeue input buffer %d", buffer->id);
+#ifdef SPASSTHROUGH_ASYNCHRO
 	dev->curbuffer = buffer->next;
 	buffer->next = NULL;
+#endif
 
 	if (bytesused)
 		*bytesused = (buffer->bytesused * dev->resize.numerator) / dev->resize.denominator;
@@ -616,6 +621,16 @@ EXT_API int spassthrough_queue_input(Passthrough_t *dev, int index, void *mem, s
 		errno = EAGAIN;
 		return -1;
 	}
+#ifndef SPASSTHROUGH_ASYNCHRO
+	if (buffer != dev->curbuffer)
+	{
+		err("spassthrough: queue input buffer %d is not the fifo head", buffer->id);
+		errno = EINVAL;
+		return -1;
+	}
+	dev->curbuffer = buffer->next;
+	buffer->next = NULL;
+#endif
 	buffer->state = queued;
 	spassthrough_dbg("spassthrough:   queue input buffer %d", buffer->id);
 	if (dev->parent)
@@ -677,11 +692,8 @@ static int _passthrough_publish(Passthrough_t *dev, FrameBuffer_t *buffer)
 			last->next = part;
 		}
 	}
-	if (dup->completion_fd >= 0)
-	{
-		uint64_t n = nsplits;
-		(void)write(dup->completion_fd, &n, sizeof(n));
-	}
+	uint64_t n = nsplits;
+	(void)write(dup->completion_fd, &n, sizeof(n));
 	return 0;
 }
 
@@ -730,11 +742,8 @@ EXT_API int spassthrough_dequeue_output(Passthrough_t *dev, void **mem, size_t *
 		*flags = buffer->flags;
 	dev->curbuffer = dev->curbuffer->next;
 	buffer->state = dequeued;
-	if (dev->completion_fd >= 0)
-	{
-		uint64_t val;
-		(void)read(dev->completion_fd, &val, sizeof(val));
-	}
+	uint64_t val;
+	(void)read(dev->completion_fd, &val, sizeof(val));
 	return buffer->id;
 }
 
@@ -790,7 +799,7 @@ EXT_API int spassthrough_queue_output(Passthrough_t *dev, int index, void *mem, 
 		while (curbuffer->next) curbuffer = curbuffer->next;
 		curbuffer->next = buffer;
 	}
-	if (dev->completion_fd >= 0 && !dev->waiting)
+	if (!dev->waiting)
 	{
 		uint64_t one = 1;
 		(void)write(dev->completion_fd, &one, sizeof(one));
@@ -830,8 +839,7 @@ static void _passthrough_freedmabuf(Passthrough_t *dev)
 
 EXT_API void spassthrough_destroy(Passthrough_t *dev)
 {
-	if (dev->completion_fd >= 0)
-		close(dev->completion_fd);
+	close(dev->completion_fd);
 	if (dev->type == device_input && dev->branch.dev)
 	{
 		dev->branch.ops->destroy(dev->branch.dev);
