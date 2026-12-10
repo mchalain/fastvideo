@@ -75,8 +75,9 @@ struct EGL_s
 	GLProgram_t *programs;
 	GLBuffer_t *buffers;
 	void *arraybuffers;
-	int curbufferid;
 	int nbuffers;
+	GLBuffer_t *fifo;
+	int nfifos;
 };
 
 #ifndef EGL_KHR_image
@@ -211,7 +212,6 @@ static EGL_t *_egl_create(const char *devicename, device_type_e type, EGLConfig_
 	dev->program_ops = prog_ops;
 	dev->programs = programs;
 
-	dev->curbufferid = -1;
 	dev->type = type;
 	warn("segl: create device %ux%u %.4s", width, height, (char *)&dev->config->parent.fourcc);
 	return dev;
@@ -353,7 +353,6 @@ EXT_API EGL_t *segl_create(const char *devicename, device_type_e type, EGLConfig
 
 		dev->native = native;
 		dev->native_ctx = nativectx;
-		dev->curbufferid = -1;
 	}
 	return dev;
 }
@@ -502,6 +501,7 @@ static int segl_requestbuffer_output(EGL_t *dev, enum buf_type_e t, va_list ap)
 				ret = texture_fromdma(dev, &dev->buffers[i], targets[i], size);
 				if (ret)
 					break;
+				dev->buffers[i].id = i;
 				dev->nbuffers++;
 			}
 		}
@@ -517,6 +517,7 @@ static int segl_requestbuffer_output(EGL_t *dev, enum buf_type_e t, va_list ap)
 				ret = texture_frommem(dev, &dev->buffers[i], targets[i], size);
 				if (ret)
 					break;
+				dev->buffers[i].id = i;
 				dev->nbuffers++;
 			}
 		}
@@ -684,6 +685,64 @@ EXT_API EGL_t *segl_duplicate(EGL_t *dev, EGLConfig_t **pconfig)
 	return dup;
 }
 
+static int _egl_pushbuffer(EGL_t *dev, int id)
+{
+	if (dev->fifo != NULL)
+	{
+		errno = EAGAIN;
+		return -1;
+	}
+
+	GLBuffer_t *buffer = &dev->buffers[id];
+	buffer->state = queued;
+	dev->fifo = buffer;
+	dev->nfifos++;
+
+#ifndef SEGL_FASTGPU
+	_egl_makecurrent(dev);
+#endif
+	dev->program_ops->run(dev->programs, buffer->private);
+	errno = 0;
+	if (eglSwapBuffers(dev->egldisplay, dev->eglsurface) == EGL_FALSE)
+		err("EGL swapbuffers error %m");
+	// errno is set to EAGAIN after eglSwapBuffers
+	errno = 0;
+	int ret = dev->native->flush(dev->native_ctx);
+	if (!ret)
+	{
+		buffer->state = ready;
+		if (dev->dup)
+		{
+			buffer = &dev->dup->buffers[buffer->id];
+			if (buffer->state == queued)
+			{
+				buffer->state = ready;
+			}
+		}
+	}
+	else
+		buffer->state = dequeued;
+	return 0;
+}
+
+static int _egl_popbuffer(EGL_t *dev)
+{
+	if (dev->fifo == NULL)
+	{
+		errno = EAGAIN;
+		return -1;
+	}
+	GLBuffer_t *buffer = dev->fifo;
+	dev->fifo = NULL;
+	dev->nfifos--;
+	if (buffer->state != ready)
+	{
+		errno = EAGAIN;
+		return -1;
+	}
+	return buffer->id;
+}
+
 EXT_API int segl_start(EGL_t *dev)
 {
 	if (dev->type == device_input)
@@ -694,7 +753,7 @@ EXT_API int segl_start(EGL_t *dev)
 			if (segl_queue(dev, i, NULL, 0, 0))
 				return -1;
 		}
-		dev->curbufferid = 0;
+		dev->fifo = &dev->buffers[0];
 		return 0;
 	}
 
@@ -704,7 +763,6 @@ EXT_API int segl_start(EGL_t *dev)
 		out = dev->dup->export->out(dev->dup->export_ctx);
 	_egl_makecurrent(dev);
 	dev->program_ops->setup(dev->programs, out);
-	dev->curbufferid = -1;
 	return 0;
 }
 
@@ -729,59 +787,25 @@ EXT_API int segl_queue(EGL_t *dev, int id, void *mem, size_t bytesused, int flag
 
 	if (dev->type == device_input)
 	{
+		dev->fifo = buffer;
 		buffer->state = queued;
 		return 0;
-	}
-	if (dev->curbufferid != -1)
-	{
-		errno = EAGAIN;
-		return -1;
 	}
 
 	buffer->modifiers = 0;
 	if (flags & FB_FLAGS_MODIFIER)
 		buffer->modifiers = dev->config->parent.modifiers;
 
-#ifndef SEGL_FASTGPU
-	_egl_makecurrent(dev);
-#endif
-	dev->program_ops->run(dev->programs, buffer->private);
-	errno = 0;
-	if (eglSwapBuffers(dev->egldisplay, dev->eglsurface) == EGL_FALSE)
-		err("EGL swapbuffers error %m");
-	// errno is set to EAGAIN after eglSwapBuffers
-	errno = 0;
-	int ret = dev->native->flush(dev->native_ctx);
-	if (!ret)
-	{
-		dev->curbufferid = id;
-		if (dev->dup)
-		{
-			buffer = &dev->dup->buffers[id];
-			if (buffer->state == queued)
-			{
-				buffer->state = ready;
-			}
-		}
-	}
-	return ret;
+	return _egl_pushbuffer(dev, id);
 }
 
 EXT_API int segl_dequeue(EGL_t *dev, void **mem, size_t *bytesused, int *flags)
 {
 	errno = 0;
-	int id = dev->curbufferid;
 	if (dev->type == device_input)
 	{
-		if (id == -1)
-		{
-			errno = EAGAIN;
-			return id;
-		}
-		GLBuffer_t *buffer = &dev->buffers[id];
-		if (!buffer)
-			return -1;
-		if (buffer->state != ready)
+		GLBuffer_t *buffer = dev->fifo;
+		if (!buffer || buffer->state != ready)
 		{
 			errno = EAGAIN;
 			return -1;
@@ -795,30 +819,29 @@ EXT_API int segl_dequeue(EGL_t *dev, void **mem, size_t *bytesused, int *flags)
 		if (bytesused)
 			*bytesused = buffer->size;
 		buffer->state = dequeued;
-		dev->curbufferid++;
-		dev->curbufferid %= dev->nbuffers;
-		return id;
+		int id = buffer->id + 1;
+		id %= dev->nbuffers;
+		dev->fifo = &dev->buffers[id];
+		return buffer->id;
 	}
-	if (id == -1)
-	{
-		errno = EAGAIN;
+	int id = _egl_popbuffer(dev);
+	if (id < 0)
 		return -1;
-	}
-	dev->curbufferid = -1;
 	GLBuffer_t *buffer = &dev->buffers[id];
+	buffer->state = dequeued;
+
 #ifndef SEGL_FASTGPU
 	_egl_makecurrent(dev);
 #endif
 	dev->program_ops->stop(dev->programs, buffer->private);
 	if (dev->native->sync(dev->native_ctx) < 0)
 		return -1;
-
 	return id;
 }
 
 EXT_API int segl_fd(EGL_t *dev, int writer)
 {
-	if (writer && dev->curbufferid == -1)
+	if (writer && dev->fifo == NULL)
 		return 0;
 	if (writer)
 		return -1;
@@ -1012,7 +1035,7 @@ int segl_loadjsonconfiguration(void *arg, void *entry)
 		}
 	}
 	json_t *nbuffers = json_object_get(jconfig, "nbuffers");
-	if (nbuffers && config->nbuffers != MAX_BUFFERS && json_is_integer(nbuffers))
+	if (nbuffers && config->nbuffers == MAX_BUFFERS && json_is_integer(nbuffers))
 		config->nbuffers = json_integer_value(nbuffers);
 
 	return 0;

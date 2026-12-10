@@ -55,6 +55,7 @@ struct GLBuffer_s
 	uint64_t modifiers;
 	void* private;
 	FrameBuffer_state_e state;
+	GLBuffer_t *next;
 };
 
 typedef struct GLProgram_s GLProgram_t;
