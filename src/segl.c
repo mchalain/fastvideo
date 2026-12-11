@@ -685,6 +685,15 @@ EXT_API EGL_t *segl_duplicate(EGL_t *dev, EGLConfig_t **pconfig)
 	return dup;
 }
 
+static int _egl_firstqueuedbuffer(EGL_t *dev)
+{
+	int id = 0;
+	while (id < dev->nbuffers && dev->buffers[id].state != queued) id++;
+	if (id == dev->nbuffers)
+		return -1;
+	return id;
+}
+
 static int _egl_pushbuffer(EGL_t *dev, int id)
 {
 	if (dev->nfifos == dev->nbuffers)
@@ -737,7 +746,8 @@ EXT_API int segl_start(EGL_t *dev)
 			if (segl_queue(dev, i, NULL, 0, 0))
 				return -1;
 		}
-		dev->fifo = &dev->buffers[0];
+		dev->fifo = NULL;
+		dev->nfifos = 0;
 		return 0;
 	}
 
@@ -775,11 +785,9 @@ static int _egl_flushfifo(EGL_t *dev)
 		buffer->state = ready;
 		if (dev->dup)
 		{
-			buffer = &dev->dup->buffers[buffer->id];
-			if (buffer->state == queued)
-			{
-				buffer->state = ready;
-			}
+			int id = _egl_firstqueuedbuffer(dev->dup);
+			if (_egl_pushbuffer(dev->dup, id) > 0)
+				dev->dup->buffers[id].state = ready;
 		}
 	}
 	else
@@ -824,12 +832,10 @@ EXT_API int segl_dequeue(EGL_t *dev, void **mem, size_t *bytesused, int *flags)
 	errno = 0;
 	if (dev->type == device_input)
 	{
-		GLBuffer_t *buffer = dev->fifo;
-		if (!buffer || buffer->state != ready)
-		{
-			errno = EAGAIN;
+		int id = _egl_popbuffer(dev);
+		if (id < 0)
 			return -1;
-		}
+		GLBuffer_t *buffer = &dev->buffers[id];
 		dev->export->flush(dev->export_ctx, buffer);
 		if (mem)
 			*mem = buffer->memory;
@@ -839,9 +845,6 @@ EXT_API int segl_dequeue(EGL_t *dev, void **mem, size_t *bytesused, int *flags)
 		if (bytesused)
 			*bytesused = buffer->size;
 		buffer->state = dequeued;
-		int id = buffer->id + 1;
-		id %= dev->nbuffers;
-		dev->fifo = &dev->buffers[id];
 		return buffer->id;
 	}
 	int id = _egl_popbuffer(dev);
