@@ -238,6 +238,16 @@ int sconfig_loaddefinition(DeviceConf_t *config, json_t *definition)
 	return 0;
 }
 
+static const char *_sconfig_option(const char *opts, const char *key)
+{
+	for (const char *it = strstr(opts, key); it != NULL; it = strstr(it + 1, key))
+	{
+		if (it == opts || strchr(",:?&", it[-1]) != NULL)
+			return it;
+	}
+	return NULL;
+}
+
 int sconfig_mergedefinition(DeviceConf_t *dest, DeviceConf_t *src)
 {
 	if (!dest->x)
@@ -256,6 +266,8 @@ int sconfig_mergedefinition(DeviceConf_t *dest, DeviceConf_t *src)
 		dest->fourcc = src->fourcc;
 	if (!dest->fps)
 		dest->fps = src->fps;
+	if (!dest->name)
+		dest->name = src->name;
 	return 0;
 }
 
@@ -396,13 +408,13 @@ DeviceConf_t *config_create(const char *name, FastVideoDevice_ops_t *ops, void *
 		const char *fps = NULL;
 		if (opts)
 		{
-			x = strstr(opts, "x=");
-			y = strstr(opts, "y=");
-			width = strstr(opts, "width=");
-			height = strstr(opts, "height=");
-			stride = strstr(opts, "stride=");
-			fourcc = strstr(opts, "fourcc=");
-			fps = strstr(opts, "fps=");
+			x = _sconfig_option(opts, "x=");
+			y = _sconfig_option(opts, "y=");
+			width = _sconfig_option(opts, "width=");
+			height = _sconfig_option(opts, "height=");
+			stride = _sconfig_option(opts, "stride=");
+			fourcc = _sconfig_option(opts, "fourcc=");
+			fps = _sconfig_option(opts, "fps=");
 		}
 		if (x)
 		{
