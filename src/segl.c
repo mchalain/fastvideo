@@ -687,7 +687,7 @@ EXT_API EGL_t *segl_duplicate(EGL_t *dev, EGLConfig_t **pconfig)
 
 static int _egl_pushbuffer(EGL_t *dev, int id)
 {
-	if (dev->fifo != NULL)
+	if (dev->nfifos == dev->nbuffers)
 	{
 		errno = EAGAIN;
 		return -1;
@@ -695,34 +695,17 @@ static int _egl_pushbuffer(EGL_t *dev, int id)
 
 	GLBuffer_t *buffer = &dev->buffers[id];
 	buffer->state = queued;
-	dev->fifo = buffer;
-	dev->nfifos++;
-
-#ifndef SEGL_FASTGPU
-	_egl_makecurrent(dev);
-#endif
-	dev->program_ops->run(dev->programs, buffer->private);
-	errno = 0;
-	if (eglSwapBuffers(dev->egldisplay, dev->eglsurface) == EGL_FALSE)
-		err("EGL swapbuffers error %m");
-	// errno is set to EAGAIN after eglSwapBuffers
-	errno = 0;
-	int ret = dev->native->flush(dev->native_ctx);
-	if (!ret)
+	if (dev->fifo)
 	{
-		buffer->state = ready;
-		if (dev->dup)
-		{
-			buffer = &dev->dup->buffers[buffer->id];
-			if (buffer->state == queued)
-			{
-				buffer->state = ready;
-			}
-		}
+		GLBuffer_t *last = dev->fifo;
+		while (last->next) last = last->next;
+		last->next = buffer;
 	}
 	else
-		buffer->state = dequeued;
-	return 0;
+		dev->fifo = buffer;
+	dev->nfifos++;
+
+	return dev->nfifos;
 }
 
 static int _egl_popbuffer(EGL_t *dev)
@@ -733,13 +716,14 @@ static int _egl_popbuffer(EGL_t *dev)
 		return -1;
 	}
 	GLBuffer_t *buffer = dev->fifo;
-	dev->fifo = NULL;
-	dev->nfifos--;
 	if (buffer->state != ready)
 	{
 		errno = EAGAIN;
 		return -1;
 	}
+	dev->fifo = dev->fifo->next;
+	dev->nfifos--;
+	buffer->next = NULL;
 	return buffer->id;
 }
 
@@ -774,11 +758,43 @@ EXT_API int segl_stop(EGL_t *dev)
 	return 0;
 };
 
+static int _egl_flushfifo(EGL_t *dev)
+{
+	GLBuffer_t *buffer = dev->fifo;
+#ifndef SEGL_FASTGPU
+	_egl_makecurrent(dev);
+#endif
+	dev->program_ops->run(dev->programs, buffer->private);
+	errno = 0;
+	if (eglSwapBuffers(dev->egldisplay, dev->eglsurface) == EGL_FALSE)
+		err("EGL swapbuffers error %m");
+	// errno is set to EAGAIN after eglSwapBuffers
+	errno = 0;
+	if (!dev->native->flush(dev->native_ctx))
+	{
+		buffer->state = ready;
+		if (dev->dup)
+		{
+			buffer = &dev->dup->buffers[buffer->id];
+			if (buffer->state == queued)
+			{
+				buffer->state = ready;
+			}
+		}
+	}
+	else
+	{
+		buffer->state = dequeued;
+		return -1;
+	}
+	return 0;
+}
+
 EXT_API int segl_queue(EGL_t *dev, int id, void *mem, size_t bytesused, int flags)
 {
 	errno = 0;
 
-	if ((int)id > dev->nbuffers)
+	if (id < 0 || id >= dev->nbuffers)
 	{
 		err("segl: unknown buffer id %d", id);
 		return -1;
@@ -787,7 +803,6 @@ EXT_API int segl_queue(EGL_t *dev, int id, void *mem, size_t bytesused, int flag
 
 	if (dev->type == device_input)
 	{
-		dev->fifo = buffer;
 		buffer->state = queued;
 		return 0;
 	}
@@ -796,7 +811,12 @@ EXT_API int segl_queue(EGL_t *dev, int id, void *mem, size_t bytesused, int flag
 	if (flags & FB_FLAGS_MODIFIER)
 		buffer->modifiers = dev->config->parent.modifiers;
 
-	return _egl_pushbuffer(dev, id);
+	int ret = _egl_pushbuffer(dev, id);
+	if (ret < 0)
+		return -1;
+	if (ret == 1)
+		return _egl_flushfifo(dev);
+	return 0;
 }
 
 EXT_API int segl_dequeue(EGL_t *dev, void **mem, size_t *bytesused, int *flags)
@@ -836,12 +856,15 @@ EXT_API int segl_dequeue(EGL_t *dev, void **mem, size_t *bytesused, int *flags)
 	dev->program_ops->stop(dev->programs, buffer->private);
 	if (dev->native->sync(dev->native_ctx) < 0)
 		return -1;
+	if (dev->nfifos > 0 && _egl_flushfifo(dev))
+		return -1;
+
 	return id;
 }
 
 EXT_API int segl_fd(EGL_t *dev, int writer)
 {
-	if (writer && dev->fifo == NULL)
+	if (writer && dev->nfifos == 0)
 		return 0;
 	if (writer)
 		return -1;
