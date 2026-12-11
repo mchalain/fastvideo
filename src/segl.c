@@ -77,6 +77,7 @@ struct EGL_s
 	void *arraybuffers;
 	int nbuffers;
 	GLBuffer_t *fifo;
+	GLBuffer_t *fifoend;
 	int nfifos;
 };
 
@@ -688,6 +689,12 @@ EXT_API EGL_t *segl_duplicate(EGL_t *dev, EGLConfig_t **pconfig)
 static int _egl_firstqueuedbuffer(EGL_t *dev)
 {
 	int id = 0;
+	if (dev->fifoend)
+		id = (dev->fifoend->id + 1) % dev->nbuffers;
+	if (dev->buffers[id].state == queued)
+		return id;
+	/// this should arrive only if the next plugin lost a buffer
+	id = 0;
 	while (id < dev->nbuffers && dev->buffers[id].state != queued) id++;
 	if (id == dev->nbuffers)
 		return -1;
@@ -706,12 +713,11 @@ static int _egl_pushbuffer(EGL_t *dev, int id)
 	buffer->state = queued;
 	if (dev->fifo)
 	{
-		GLBuffer_t *last = dev->fifo;
-		while (last->next) last = last->next;
-		last->next = buffer;
+		dev->fifoend->next = buffer;
 	}
 	else
 		dev->fifo = buffer;
+	dev->fifoend = buffer;
 	dev->nfifos++;
 
 	return dev->nfifos;
@@ -786,8 +792,10 @@ static int _egl_flushfifo(EGL_t *dev)
 		if (dev->dup)
 		{
 			int id = _egl_firstqueuedbuffer(dev->dup);
-			if (_egl_pushbuffer(dev->dup, id) > 0)
+			if (id >= 0 && _egl_pushbuffer(dev->dup, id) > 0)
 				dev->dup->buffers[id].state = ready;
+			else
+				dbg("segl: %s frame dropped, no free buffer", dev->config->parent.name);
 		}
 	}
 	else
