@@ -55,8 +55,8 @@ struct GLProgram_s
 	uint32_t width;
 	uint32_t height;
 	/// size of the drawn image
-	uint32_t outwidth;
-	uint32_t outheight;
+	EGLint outwidth;
+	EGLint outheight;
 	uint32_t fourcc;
 	void *controls_data;
 	GLProgram_Uniform_t *controls;
@@ -582,6 +582,21 @@ static int _glbuffer_setframetexture(GLuint texture, GLenum textype, uint32_t wi
 	return 0;
 }
 
+static void _glprog_surfacesize(GLProgram_t *program)
+{
+	EGLDisplay display = eglGetCurrentDisplay();
+	EGLSurface surface = eglGetCurrentSurface(EGL_DRAW);
+	if (surface == EGL_NO_SURFACE ||
+		!eglQuerySurface(display, surface, EGL_WIDTH, &program->outwidth) ||
+		!eglQuerySurface(display, surface, EGL_HEIGHT, &program->outheight) ||
+		program->outwidth <= 0 || program->outheight <= 0)
+	{
+		program->outwidth = program->width;
+		program->outheight = program->height;
+	}
+	dbg("segl: %s draws into %dx%d", program->config?program->config->name:"", program->outwidth, program->outheight);
+}
+
 static GL_Buffer_t *_glbuffer_createout(GLProgram_t *program, const char *name)
 {
 	uint32_t width = program->width;
@@ -672,7 +687,14 @@ static GL_Buffer_t *gltexture_create(GLProgram_t *program, const char *name, con
 		id = 0;
 	}
 	else if (! strcmp("out", src))
-		return _glbuffer_createout(program, name);
+	{
+		GLProgram_t *last = program;
+		while (last->next)
+			last = last->next;
+		if (last->outwidth == 0)
+			_glprog_surfacesize(last);
+		return _glbuffer_createout(last, name);
+	}
 	else
 		id = program->lasttextureid++;
 	GLuint texture = 0;
@@ -813,20 +835,7 @@ static int _glprog_run(GLProgram_t *program, GL_Buffer_t *buffer, GLProgram_t *p
 		}
 	}
 	else if (program->outwidth == 0)
-	{
-		/// the size of the output surface may differ from the input
-		EGLDisplay display = eglGetCurrentDisplay();
-		EGLSurface surface = eglGetCurrentSurface(EGL_DRAW);
-		if (surface == EGL_NO_SURFACE ||
-			!eglQuerySurface(display, surface, EGL_WIDTH, &program->outwidth) ||
-			!eglQuerySurface(display, surface, EGL_HEIGHT, &program->outheight) ||
-			program->outwidth <= 0 || program->outheight <= 0)
-		{
-			program->outwidth = program->width;
-			program->outheight = program->height;
-		}
-		dbg("segl: %s draws into %dx%d", program->config?program->config->name:"", program->surfacewidth, program->surfaceheight);
-	}
+		_glprog_surfacesize(program);
 	glViewport(0, 0, program->outwidth, program->outheight);
 	glClear(GL_COLOR_BUFFER_BIT);
 
@@ -998,7 +1007,7 @@ int glprog_setuniform(GLProgram_t *program, GLProgram_Uniform_t *uniform)
 static void glprog_destroy(GLProgram_t *program)
 {
 	if (program->next)
-		return glprog_destroy(program->next);
+		glprog_destroy(program->next);
 	if (program->out)
 	{
 		glbuffer_destroy(program->out);
