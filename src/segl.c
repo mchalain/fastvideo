@@ -786,16 +786,22 @@ static int _egl_flushfifo(EGL_t *dev)
 		err("EGL swapbuffers error %m");
 	// errno is set to EAGAIN after eglSwapBuffers
 	errno = 0;
-	if (!dev->native->flush(dev->native_ctx, buffer))
+	GLBuffer_t *out = NULL;
+	int id = -1;
+	if (dev->dup)
+	{
+		id = _egl_firstqueuedbuffer(dev->dup);
+		if (id >= 0)
+			out = &dev->dup->buffers[id];
+	}
+	if (!dev->native->flush(dev->native_ctx, out))
 	{
 		buffer->state = ready;
-		if (dev->dup)
+		if (id >= 0 && _egl_pushbuffer(dev->dup, id) > 0)
+			dev->dup->buffers[id].state = ready;
+		else if (dev->dup)
 		{
-			int id = _egl_firstqueuedbuffer(dev->dup);
-			if (id >= 0 && _egl_pushbuffer(dev->dup, id) > 0)
-				dev->dup->buffers[id].state = ready;
-			else
-				dbg("segl: %s frame dropped, no free buffer", dev->config->parent.name);
+			dbg("segl: %s frame dropped, no free buffer", dev->config->parent.name);
 		}
 	}
 	else
