@@ -91,7 +91,7 @@ struct EGLNative_s
 	const EGLint *(*attributes)(void *native);
 	EGLSurface (*surface)(void *native, EGLConfig eglConfig);
 	int (*fd)(void *native);
-	int (*flush)(void *native);
+	int (*flush)(void *native, GLBuffer_t *buffer);
 	int (*sync)(void *native);
 	void (*destroy)(void *native);
 };
