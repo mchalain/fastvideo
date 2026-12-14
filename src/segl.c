@@ -786,7 +786,7 @@ static int _egl_flushfifo(EGL_t *dev)
 		err("EGL swapbuffers error %m");
 	// errno is set to EAGAIN after eglSwapBuffers
 	errno = 0;
-	if (!dev->native->flush(dev->native_ctx))
+	if (!dev->native->flush(dev->native_ctx, buffer))
 	{
 		buffer->state = ready;
 		if (dev->dup)

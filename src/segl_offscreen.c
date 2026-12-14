@@ -67,7 +67,7 @@ static int native_fd(void *native_ctx)
 	return -1;
 }
 
-static int native_flush(void *native_ctx)
+static int native_flush(void *native_ctx, GLBuffer_t *buffer)
 {
 	return 0;
 }

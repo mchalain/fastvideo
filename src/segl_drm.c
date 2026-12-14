@@ -889,7 +889,7 @@ static int native_fd(void *native_ctx)
 }
 
 static struct gbm_bo *old_bo = NULL;
-static int native_flush(void *native_ctx)
+static int native_flush(void *native_ctx, GLBuffer_t *buffer)
 {
 	SEGLNative_ctx_t *ctx = native_ctx;
 	struct gbm_surface *surface = ctx->surface;

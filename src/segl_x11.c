@@ -72,7 +72,7 @@ static int native_fd(void *natvie_ctx)
 	return -1;
 }
 
-static int native_flush(void *native_ctx)
+static int native_flush(void *native_ctx, GLBuffer_t *buffer)
 {
 	SEGLNative_ctx_t *ctx = (SEGLNative_ctx_t *)native_ctx;
 	XEvent xev;
