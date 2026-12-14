@@ -1,11 +1,16 @@
 #include <stdint.h>
 #include <inttypes.h>
+#include <unistd.h>
 
 #include <GLES2/gl2.h>
 #include <GLES2/gl2ext.h>
 
 #include "segl.h"
 #include "log.h"
+
+#ifndef DRM_FORMAT_MOD_INVALID
+#define DRM_FORMAT_MOD_INVALID 0x00ffffffffffffffULL
+#endif
 
 #define EXPORT_RENDER 0
 
@@ -154,8 +159,6 @@ static int _egl_export_setbuffer(void *arg, GLBuffer_t *buffer)
 	{
 		eglExportDMABUFImageMESA(ctx->egldisplay, image, &dma_buf[0], &stride[0], &offset[0]);
 	}
-//	if (stride[0] != dev->buffers[id].size / dev->config->parent.height)
-//		err("segl: exported format not aligned");
 	if (ctx->config->parent.fourcc && ctx->config->parent.fourcc != fourcc)
 	{
 		uint32_t orig = 0;
@@ -167,23 +170,31 @@ static int _egl_export_setbuffer(void *arg, GLBuffer_t *buffer)
 		}
 	}
 
-	dbg("segl: export format modifier %.4s, %#"PRIx64"", (char *)&fourcc, modifiers[0]);
-	for (int i = 0; i < 4; i++)
-	{
-		if (modifiers[i] == ctx->config->parent.modifiers)
-		{
-			buffer->modifiers = modifiers[i];
-			break;
-		}
-		err("segl: format modifier present but not set (%"PRId64"/%"PRId64")", modifiers[i], ctx->config->parent.modifiers);
-	}
 	eglDestroyImageKHR(ctx->egldisplay, image);
+	uint64_t modifier = modifiers[0];
+	dbg("segl: export format modifier %.4s, %#"PRIx64"", (char *)&fourcc, modifier);
+	if (modifier == DRM_FORMAT_MOD_INVALID)
+	{
+		warn("segl: export format modifier unknown");
+		modifier = ctx->config->parent.modifiers;
+	}
+	if (((modifier < sizeof(uint32_t)) > sizeof(uint32_t)) != ctx->config->parent.modifiers)
+	{
+		err("segl: export format modifier %#"PRIx64" differs from configuration %#"PRIx64"",
+			modifier, ctx->config->parent.modifiers);
+		for (int j = 0; j < numplanes && j < 5; j++)
+			if (dma_buf[j] > 0)
+				close(dma_buf[j]);
+		return -1;
+	}
+	buffer->modifiers = modifier;
 
 	uint32_t size = stride[0] * ctx->config->parent.height;
 	if (!buffer->size)
 		buffer->size = size;
 	if (buffer->size != size)
-		err("segl: export image size different");
+		err("segl: export image size different %u instead of %u (pitch %d x %u lines, %u bytes per pixel)",
+			size, buffer->size, stride[0], ctx->config->parent.height, buffer->pitch);
 	buffer->pitch = stride[0];
 	buffer->dma_fd = dma_buf[0];
 	buffer->offset = offset[0];
@@ -208,9 +219,6 @@ static int _egl_export_fd(void *arg)
 
 static void _egl_export_destroy(void *arg)
 {
-	EGLExportImageMesa_t *ctx = (EGLExportImageMesa_t *)arg;
-	const EGLProg_ops_t *engine = segl_engine(ctx->egl);
-	engine->buffer.destroy(ctx->out);
 	free(arg);
 }
 
