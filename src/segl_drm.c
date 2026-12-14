@@ -4,6 +4,7 @@
 #include <fcntl.h>
 #include <errno.h>
 #include <inttypes.h>
+#include <poll.h>
 
 #include <GLES2/gl2.h>
 #include <EGL/egl.h>
@@ -55,16 +56,19 @@ typedef enum {
 	SDRM_PROPID_LAST
 } properties_id;
 
+typedef struct EGLWritebackBuffer_s EGLWritebackBuffer_t;
+struct EGLWritebackBuffer_s
+{
+	uint32_t fb_id;
+	int fence;
+};
+
 typedef struct EGLExportDRMWriteback_s EGLExportDRMWriteback_t;
 struct EGLExportDRMWriteback_s
 {
-	int out_fd;
 	const EGLConfig_t *config;
 	int fd;
 	uint32_t connector_id;
-	GLBuffer_t *buffers[MAX_BUFFERS];
-	int nbuffers;
-	int currentid;
 };
 
 static struct drm_s {
@@ -397,8 +401,6 @@ static int init_drm(int fd, uint32_t fourcc, uint32_t width, uint32_t height, in
 #ifndef SEGL_DRM_DISABLE_ATOMIC_COMMIT
 	drm.properties[SDRM_PROPID_CRTC_ID] = sdrm_propertyid(fd, DRM_MODE_OBJECT_CONNECTOR, drm.connector_id, "CRTC_ID");
 	uint32_t prop_plane_crtc_id = sdrm_propertyid(fd, DRM_MODE_OBJECT_PLANE, drm.plane_id, "CRTC_ID");
-	if (drmModeObjectSetProperty(fd, prop_plane_crtc_id, DRM_MODE_OBJECT_PLANE, prop_plane_crtc_id, drm.plane_id) < 0)
-		warn("segl: set CRTC to plane error");
 	if (prop_plane_crtc_id != drm.properties[SDRM_PROPID_CRTC_ID])
 	{
 		warn("sdrm: CRTC_ID for plane(%u) and connector(%u) differents", prop_plane_crtc_id, drm.properties[SDRM_PROPID_CRTC_ID]);
@@ -488,10 +490,7 @@ static void page_flip_handler(int fd, unsigned int frame,
 		  unsigned int sec, unsigned int usec, void *data)
 {
 	struct drm_s *drm = (struct drm_s *)data;
-#ifndef SEGL_DRM_DISABLE_ATOMIC_COMMIT
-	if (!drm->writeback || drm->writeback->out_fd == 0)
-#endif
-		drm->waiting_for_flip = 0;
+	drm->waiting_for_flip = 0;
 }
 
 static const EGLint g_attributes[][21] = {
@@ -938,15 +937,18 @@ static int native_flush(void *native_ctx, GLBuffer_t *buffer)
 	if (drm->properties[SDRM_PROPID_CRTC_H] != (uint32_t)-1 &&
 		drmModeAtomicAddProperty(req, drm->plane_id, drm->properties[SDRM_PROPID_CRTC_H], drm->mode.vdisplay) < 0)
 		goto commit_error;
-	if (drm->writeback)
+	if (drm->writeback && buffer && buffer->private)
 	{
-		if (drmModeAtomicAddProperty(req, drm->writeback->connector_id, drm->properties[SDRM_PROPID_WRITEBACK_OUT_FENCE_PTR], (uint64_t)(long)&(drm->writeback)->out_fd) < 0)
+		EGLWritebackBuffer_t *wbbuffer = buffer->private;
+		if (wbbuffer->fence >= 0)
+		{
+			close(wbbuffer->fence);
+			wbbuffer->fence = -1;
+		}
+		if (drmModeAtomicAddProperty(req, drm->writeback->connector_id, drm->properties[SDRM_PROPID_WRITEBACK_OUT_FENCE_PTR], (uint64_t)(long)&wbbuffer->fence) < 0)
 			goto commit_error;
-		GLBuffer_t *buffer = drm->writeback->buffers[drm->writeback->currentid];
-		if (drmModeAtomicAddProperty(req, drm->writeback->connector_id, drm->properties[SDRM_PROPID_WRITEBACK_FB_ID], buffer->id) < 0)
+		if (drmModeAtomicAddProperty(req, drm->writeback->connector_id, drm->properties[SDRM_PROPID_WRITEBACK_FB_ID], wbbuffer->fb_id) < 0)
 			goto commit_error;
-		drm->writeback->currentid++;
-		drm->writeback->currentid %= drm->writeback->nbuffers;
 	}
 
 	ret = drmModeAtomicCommit(drm->fd, req, drm->flags, drm);
@@ -984,11 +986,6 @@ static int native_sync(void *native_ctx)
 		errno = EAGAIN;
 		return -1;
 	}
-	if (drm.writeback && drm.writeback->out_fd > 0)
-	{
-		close(drm.writeback->out_fd);
-		drm.writeback->out_fd = 0;
-	}
 	return 0;
 }
 
@@ -1020,6 +1017,18 @@ static void *_egl_export_create(EGL_t *dev, EGLDisplay eglDisplay, EGLContext eg
 {
 	drmModeRes *resources;
 
+	uint32_t fbprop = drm.properties[SDRM_PROPID_WRITEBACK_FB_ID];
+	uint32_t fenceprop = drm.properties[SDRM_PROPID_WRITEBACK_OUT_FENCE_PTR];
+	if (fbprop == 0 || fbprop == (uint32_t)-1 || fenceprop == 0 || fenceprop == (uint32_t)-1)
+	{
+		err("segl: drm writeback properties unavailable");
+		return NULL;
+	}
+	if (drm.writeback)
+	{
+		err("segl: drm writeback already used");
+		return NULL;
+	}
 	resources = drmModeGetResources(drm.fd);
 	if (!resources)
 	{
@@ -1031,11 +1040,15 @@ static void *_egl_export_create(EGL_t *dev, EGLDisplay eglDisplay, EGLContext eg
 	drmModeConnector *connector;
 	connector = find_connector(drm.fd, resources, &drm.width, &drm.height, NULL, NULL, 1);
 	if (!connector)
+	{
+		drmModeFreeResources(resources);
 		return NULL;
+	}
 
 	EGLExportDRMWriteback_t *ctx = calloc(1, sizeof(*ctx));
 	ctx->config = segl_config(dev);
-	ctx->fd = drm.fd;
+	/// keep open the fd for clean destroying
+	ctx->fd = dup(drm.fd);
 
 	ctx->connector_id = connector->connector_id;
 	drmModeFreeConnector(connector);
@@ -1057,49 +1070,114 @@ static int _egl_export_setbuffer(void *arg, GLBuffer_t *buffer)
 
 	uint32_t width = ctx->config->parent.width;
 	uint32_t height = ctx->config->parent.height;
-	uint32_t bo_handle;
-	uint64_t size;
-	ctx->buffers[buffer->id] = buffer;
-	ctx->nbuffers++;
-	drmModeCreateDumbBuffer(ctx->fd, width, height, 32, 0, &bo_handle, &buffer->pitch, &size);
+	uint32_t fourcc = ctx->config->parent.fourcc;
+	if (!fourcc)
+		fourcc = FOURCC_XR24;
+	/// the writeback framebuffer has the size of the CRTC
+	if (width != drm.mode.hdisplay || height != drm.mode.vdisplay)
+	{
+		err("segl: drm writeback %ux%u differs from the mode %ux%u",
+			width, height, drm.mode.hdisplay, drm.mode.vdisplay);
+		return -1;
+	}
+
+	uint32_t handle = 0;
+	uint64_t size = 0;
+	uint32_t pitch = 0;
+	if (drmModeCreateDumbBuffer(ctx->fd, width, height, 32, 0, &handle, &pitch, &size))
+	{
+		err("segl: drm dumb buffer %ux%u error %m", width, height);
+		return -1;
+	}
+	uint32_t handles[4] = {handle};
+	uint32_t pitches[4] = {pitch};
+	uint32_t offsets[4] = {0};
+	uint32_t fb_id = 0;
+	int dma_fd = -1;
+	if (drmModeAddFB2(ctx->fd, width, height, fourcc, handles, pitches, offsets, &fb_id, 0))
+	{
+		err("segl: drm writeback framebuffer %.4s error %m", (char *)&fourcc);
+		drmModeDestroyDumbBuffer(ctx->fd, handle);
+		return -1;
+	}
+	if (drmPrimeHandleToFD(ctx->fd, handle, DRM_CLOEXEC | DRM_RDWR, &dma_fd))
+	{
+		err("segl: drm writeback buffer export error %m");
+		drmModeRmFB(ctx->fd, fb_id);
+		drmModeDestroyDumbBuffer(ctx->fd, handle);
+		return -1;
+	}
+	/// the framebuffer and the dmabuf keep their own reference on the memory
+	drmModeDestroyDumbBuffer(ctx->fd, handle);
+
+	EGLWritebackBuffer_t *wbbuffer = calloc(1, sizeof(*wbbuffer));
+	wbbuffer->fb_id = fb_id;
+	wbbuffer->fence = -1;
+	/// native_flush finds the framebuffer of the buffer given by segl here
+	buffer->private = wbbuffer;
+
 	if (buffer->size && size != buffer->size)
-		err("segl: drm buffer size error (%"PRIu64" for %u", size, buffer->size);
-	drmModeAddFB(ctx->fd, width, height, 24, 32, buffer->pitch, bo_handle, (unsigned int *)&buffer->id);
-	drmPrimeHandleToFD(ctx->fd, bo_handle, 0, (int *)&buffer->dma_fd);
+		warn("segl: drm buffer size %"PRIu64" instead of %u (pitch %u)", size, buffer->size, pitch);
+	/// buffer->id is the index of the dup, it must not change
+	buffer->dma_fd = dma_fd;
+	buffer->size = size;
+	buffer->pitch = pitch;
+	buffer->offset = 0;
+	buffer->fourcc = fourcc;
+	buffer->modifiers = DRM_FORMAT_MOD_LINEAR;
 //	buffer->memory = sdmabuf_map(buffer->dma_fd, buffer->size, 1);
 	return 0;
 }
 
 static int _egl_export_flush(void *arg, GLBuffer_t *buffer)
 {
-	EGLExportDRMWriteback_t *ctx = (EGLExportDRMWriteback_t *)arg;
-	if (ctx->out_fd > 0)
-	{
-		close(ctx->out_fd);
-		ctx->out_fd = 0;
-	}
-	return 0;
+	EGLWritebackBuffer_t *wbbuffer = buffer->private;
+	if (wbbuffer == NULL || wbbuffer->fence < 0)
+		return 0;
+	int ret = 1;
+	struct pollfd pfd = {.fd = wbbuffer->fence, .events = POLLIN};
+	ret = poll(&pfd, 1, 1000);
+	if (ret == 0)
+		warn("segl: drm writeback fence timeout");
+	else if (ret < 0)
+		err("segl: drm writeback fence error %m");
+	close(wbbuffer->fence);
+	wbbuffer->fence = -1;
+	return (ret > 0)? 0 : -1;
 }
 
 static int _egl_export_releasebuffer(void *arg, GLBuffer_t *buffer)
 {
+	EGLExportDRMWriteback_t *ctx = (EGLExportDRMWriteback_t *)arg;
+	EGLWritebackBuffer_t *wbbuffer = buffer->private;
+	if (wbbuffer == NULL)
+		return 0;
+	if (wbbuffer->fence >= 0)
+		close(wbbuffer->fence);
+	drmModeRmFB(ctx->fd, wbbuffer->fb_id);
+	if (buffer->dma_fd > 0)
+		close(buffer->dma_fd);
+	buffer->dma_fd = 0;
+	free(wbbuffer);
+	buffer->private = NULL;
 	return 0;
 }
 
 static int _egl_export_fd(void *arg)
 {
-#if 0
-	EGLExportDRMWriteback_t *ctx = (EGLExportDRMWriteback_t *)arg;
-	/// This is too slow
-	return ctx->out_fd;
-#else
+	/// the fence could be given to select, but it was too slow:
+	/// the export flush waits it instead
 	return -1;
-#endif
 }
 
 static void _egl_export_destroy(void *arg)
 {
-	free(arg);
+	EGLExportDRMWriteback_t *ctx = (EGLExportDRMWriteback_t *)arg;
+	if (drm.writeback == ctx)
+		drm.writeback = NULL;
+	if (ctx->fd >= 0)
+		close(ctx->fd);
+	free(ctx);
 }
 
 EGLExport_t export_drmwriteback =
