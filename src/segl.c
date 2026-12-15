@@ -26,6 +26,7 @@ EXT_API int segl_queue(EGL_t *dev, int id, void *mem, size_t bytesused, int flag
 EXT_API int segl_dequeue(EGL_t *dev, void **mem, size_t *bytesused, int *flags);
 
 static const EGLNative_t *_segl_get_native(const char *name);
+static const EGLExport_t *_segl_get_export(const char *name);
 
 const EGLNative_t * _natives[5] = {0};
 
@@ -233,6 +234,8 @@ EXT_API EGL_t *segl_create(const char *devicename, device_type_e type, EGLConfig
 	if (!config->transfer.height)
 		config->transfer.height = config->parent.height;
 
+	if (config->native == NULL)
+		config->native = _natives[0];
 	const EGLNative_t * native = config->native;
 	if (type == device_transfer && config->export && config->export->native)
 	{
@@ -245,6 +248,10 @@ EXT_API EGL_t *segl_create(const char *devicename, device_type_e type, EGLConfig
 		err("segl: native is not available");
 		return NULL;
 	}
+	warn("segl: native %s", native->name);
+	if (config->export)
+		warn("segl: export %s", config->export->name);
+
 	void *nativectx = native->create(config);
 	if (nativectx == NULL)
 		return NULL;
@@ -938,7 +945,7 @@ DeviceConf_t * segl_createconfig(const char *name)
 #endif
 	devconfig->nbuffers = MAX_BUFFERS;
 	devconfig->export = NULL;
-	devconfig->native = _natives[0];
+	devconfig->native = NULL;
 	const char *device = sconfig_option(name, "device=");
 	if (device)
 	{
@@ -952,12 +959,12 @@ DeviceConf_t * segl_createconfig(const char *name)
 	const char *native = sconfig_option(name, "native=");
 	if (native != NULL)
 	{
-		for (int i = 0; i < (sizeof(_natives) / sizeof(*_natives)); i++)
-		{
-			if (_natives[i] && strstr(native + 7, _natives[i]->name) != NULL)
-				devconfig->native = _natives[i];
-		}
-		dbg("segl: config %s", devconfig->native->name);
+		devconfig->native = _segl_get_native(native + 7);
+	}
+	const char *export = sconfig_option(name, "export=");
+	if (export != NULL)
+	{
+		devconfig->export = _segl_get_export(export + 7);
 	}
 	if (sconfig_option(name, "noprogram") != NULL)
 		devconfig->mode |= SEGL_NOPROGRAM;
@@ -970,15 +977,31 @@ DeviceConf_t * segl_createconfig(const char *name)
 static const EGLNative_t *_segl_get_native(const char *name)
 {
 	const EGLNative_t *native = NULL;
+	size_t length = strcspn(name,",");
 	for (int i = 0; i < sizeof(_natives) / sizeof(*_natives) && _natives[i]; i++)
 	{
-		if (!strcmp(_natives[i]->name, name))
+		if (!strncmp(_natives[i]->name, name, length))
 		{
 			native = _natives[i];
 			break;
 		}
 	}
 	return native;
+}
+
+static const EGLExport_t *_segl_get_export(const char *name)
+{
+	const EGLExport_t *export= NULL;
+	size_t length = strcspn(name,",");
+	for (int i = 0; i < sizeof(_exports) / sizeof(*_exports) && _exports[i]; i++)
+	{
+		if (!strncmp(_exports[i]->name, name,length))
+		{
+			export = _exports[i];
+			break;
+		}
+	}
+	return export;
 }
 
 #ifdef HAVE_JANSSON
@@ -1038,14 +1061,10 @@ int segl_loadjsonconfiguration(void *arg, void *entry)
 	{
 		native = json_array_get(native, 0);
 	}
-	if (native && json_is_string(native))
+	if (native && json_is_string(native) && config->native == NULL)
 	{
 		const char *value = json_string_value(native);
-		const EGLNative_t *native = _segl_get_native(value);
-		if (native != NULL && config->native == _natives[0])
-		{
-			config->native = native;
-		}
+		config->native = _segl_get_native(value);
 	}
 	json_t *device = json_object_get(jconfig, "device");
 	if (device && config->device == NULL && json_is_string(device))
@@ -1068,17 +1087,10 @@ int segl_loadjsonconfiguration(void *arg, void *entry)
 	json_t *export = json_object_get(jconfig, "export");
 	if (!export)
 		export = json_object_get(transfer, "export");
-	if (export && json_is_string(export))
+	if (export && json_is_string(export) && config->export == NULL)
 	{
 		const char *value = json_string_value(export);
-		for (int i = 0; i < sizeof(_exports) / sizeof(*_exports) && _exports[i]; i++)
-		{
-			if (!strcmp(_exports[i]->name, value))
-			{
-				config->export = _exports[i];
-				break;
-			}
-		}
+		config->export = _segl_get_export(value);
 	}
 	json_t *nbuffers = json_object_get(jconfig, "nbuffers");
 	if (nbuffers && config->nbuffers == MAX_BUFFERS && json_is_integer(nbuffers))
