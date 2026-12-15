@@ -923,6 +923,10 @@ EXT_API void segl_destroy(EGL_t *dev)
 		free(dev->arraybuffers);
 	if (dev->export_ctx)
 		dev->export->destroy(dev->export_ctx);
+	if (dev->config->program)
+		free(dev->config->program);
+	if (dev->config->device)
+		free(dev->config->device);
 	if (dev->config)
 		free(dev->config);
 	free(dev);
@@ -938,12 +942,17 @@ DeviceConf_t * segl_createconfig(const char *name)
 	devconfig->nbuffers = MAX_BUFFERS;
 	devconfig->export = NULL;
 	devconfig->native = _natives[0];
-	const char *program = strstr(name, "program=");
+	const char *device = sconfig_option(name, "device=");
+	if (device)
+	{
+		devconfig->device = sconfig_dupoption(device);
+	}
+	const char *program = sconfig_option(name, "program=");
 	if (program)
 	{
-		devconfig->program = program + 8;
+		devconfig->program = sconfig_dupoption(program);
 	}
-	const char *native = strstr(name, "native=");
+	const char *native = sconfig_option(name, "native=");
 	if (native != NULL)
 	{
 		for (int i = 0; i < (sizeof(_natives) / sizeof(*_natives)); i++)
@@ -953,9 +962,9 @@ DeviceConf_t * segl_createconfig(const char *name)
 		}
 		dbg("segl: config %s", devconfig->native->name);
 	}
-	if (strstr(name, "noprogram") != NULL)
+	if (sconfig_option(name, "noprogram") != NULL)
 		devconfig->mode |= SEGL_NOPROGRAM;
-	const char *nbuffers = strstr(name, "nbuffers=");
+	const char *nbuffers = sconfig_option(name, "nbuffers=");
 	if (nbuffers)
 		devconfig->nbuffers = strtol(nbuffers + 9, NULL, 10);
 	return (DeviceConf_t *)devconfig;
@@ -1042,10 +1051,10 @@ int segl_loadjsonconfiguration(void *arg, void *entry)
 		}
 	}
 	json_t *device = json_object_get(jconfig, "device");
-	if (device && json_is_string(device))
+	if (device && config->device == NULL && json_is_string(device))
 	{
 		const char *value = json_string_value(device);
-		config->device = value;
+		config->device = strdup(value);
 	}
 	json_t *definition = json_object_get(jconfig, "definition");
 	sconfig_loaddefinition(&config->parent, definition);
