@@ -101,6 +101,9 @@ struct Proto_Config_s
 	char *interface;
 };
 
+const char *sconfig_option(const char *opts, const char *key);
+char *sconfig_dupoption(const char *opt);
+
 #ifdef HAVE_JANSSON
 typedef struct FastVideoDevice_ops_s FastVideoDevice_ops_t;
 DeviceConf_t *config_create(const char *name, FastVideoDevice_ops_t *ops, void *entry);

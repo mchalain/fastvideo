@@ -41,36 +41,30 @@ int sconfig_initproto(Proto_Config_t *protoconf, const char *name)
 			protoconf->port = atoi(port);
 		}
 	}
-	const char *host = strstr(name, "host=");
+	const char *host = sconfig_option(name, "host=");
 	if (host)
 	{
-		protoconf->host = strdup(host + 5);
-		char *end = strchr(protoconf->host, ',');
-		if (end)
-			*end = '\0';
+		protoconf->host = sconfig_dupoption(host);
 	}
-	const char *port = strstr(name, "port=");
+	const char *port = sconfig_option(name, "port=");
 	if (port)
 	{
 		protoconf->port = atoi(port + 5);
 	}
-	const char *maxframes = strstr(name, "maxframes=");
+	const char *maxframes = sconfig_option(name, "maxframes=");
 	if (maxframes)
 	{
 		protoconf->maxframes = atoi(maxframes + 10);
 	}
-	const char *mode = strstr(name, "mode=");
+	const char *mode = sconfig_option(name, "mode=");
 	if (mode)
 	{
 		protoconf->mode = mode + 5;
 	}
-	const char *interface = strstr(name, "interface=");
+	const char *interface = sconfig_option(name, "interface=");
 	if (interface)
 	{
-		protoconf->interface = strdup(interface + 10);
-		char *end = strchr(protoconf->interface, ',');
-		if (end)
-			*end = '\0';
+		protoconf->interface = sconfig_dupoption(interface);
 	}
 	return 0;
 }
@@ -238,7 +232,7 @@ int sconfig_loaddefinition(DeviceConf_t *config, json_t *definition)
 	return 0;
 }
 
-static const char *_sconfig_option(const char *opts, const char *key)
+const char *sconfig_option(const char *opts, const char *key)
 {
 	for (const char *it = strstr(opts, key); it != NULL; it = strstr(it + 1, key))
 	{
@@ -246,6 +240,16 @@ static const char *_sconfig_option(const char *opts, const char *key)
 			return it;
 	}
 	return NULL;
+}
+
+char *sconfig_dupoption(const char *opt)
+{
+	const char *start = strchr(opt, '=');	
+	char *out_opt = strdup(start);
+	char *end = strchr(out_opt, ',');
+	if (end)
+		*end = '\0';
+	return out_opt;
 }
 
 int sconfig_mergedefinition(DeviceConf_t *dest, DeviceConf_t *src)
@@ -408,13 +412,13 @@ DeviceConf_t *config_create(const char *name, FastVideoDevice_ops_t *ops, void *
 		const char *fps = NULL;
 		if (opts)
 		{
-			x = _sconfig_option(opts, "x=");
-			y = _sconfig_option(opts, "y=");
-			width = _sconfig_option(opts, "width=");
-			height = _sconfig_option(opts, "height=");
-			stride = _sconfig_option(opts, "stride=");
-			fourcc = _sconfig_option(opts, "fourcc=");
-			fps = _sconfig_option(opts, "fps=");
+			x = sconfig_option(opts, "x=");
+			y = sconfig_option(opts, "y=");
+			width = sconfig_option(opts, "width=");
+			height = sconfig_option(opts, "height=");
+			stride = sconfig_option(opts, "stride=");
+			fourcc = sconfig_option(opts, "fourcc=");
+			fps = sconfig_option(opts, "fps=");
 		}
 		if (x)
 		{
