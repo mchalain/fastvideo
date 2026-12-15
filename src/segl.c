@@ -686,19 +686,19 @@ EXT_API EGL_t *segl_duplicate(EGL_t *dev, EGLConfig_t **pconfig)
 	return dup;
 }
 
-static int _egl_firstqueuedbuffer(EGL_t *dev)
+static GLBuffer_t *_egl_firstqueuedbuffer(EGL_t *dev)
 {
 	int id = 0;
 	if (dev->fifoend)
 		id = (dev->fifoend->id + 1) % dev->nbuffers;
 	if (dev->buffers[id].state == queued)
-		return id;
+		return &dev->buffers[id];
 	/// this should arrive only if the next plugin lost a buffer
 	id = 0;
 	while (id < dev->nbuffers && dev->buffers[id].state != queued) id++;
 	if (id == dev->nbuffers)
-		return -1;
-	return id;
+		return NULL;
+	return &dev->buffers[id];
 }
 
 static int _egl_pushbuffer(EGL_t *dev, int id)
@@ -780,25 +780,22 @@ static int _egl_flushfifo(EGL_t *dev)
 #ifndef SEGL_FASTGPU
 	_egl_makecurrent(dev);
 #endif
+	GLBuffer_t *out = NULL;
+	if (dev->dup)
+	{
+		out = _egl_firstqueuedbuffer(dev->dup);
+	}
 	dev->program_ops->run(dev->programs, buffer->private);
 	errno = 0;
 	if (eglSwapBuffers(dev->egldisplay, dev->eglsurface) == EGL_FALSE)
 		err("EGL swapbuffers error %m");
 	// errno is set to EAGAIN after eglSwapBuffers
 	errno = 0;
-	GLBuffer_t *out = NULL;
-	int id = -1;
-	if (dev->dup)
-	{
-		id = _egl_firstqueuedbuffer(dev->dup);
-		if (id >= 0)
-			out = &dev->dup->buffers[id];
-	}
 	if (!dev->native->flush(dev->native_ctx, out))
 	{
 		buffer->state = ready;
-		if (id >= 0 && _egl_pushbuffer(dev->dup, id) > 0)
-			dev->dup->buffers[id].state = ready;
+		if (out && _egl_pushbuffer(dev->dup, out->id) > 0)
+			out->state = ready;
 		else if (dev->dup)
 		{
 			dbg("segl: %s frame dropped, no free buffer", dev->config->parent.name);
