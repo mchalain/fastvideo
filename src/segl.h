@@ -74,7 +74,9 @@ struct EGLConfig_s
 	DeviceConf_t parent;
 	DeviceConf_t transfer;
 	int nbuffers;
+#ifdef SEGL_INFLIGHT
 	int inflight;
+#endif
 	const EGLNative_t *native;
 	char *device;
 	const EGLProg_ops_t *prog_ops;
@@ -98,7 +100,9 @@ struct EGLNative_s
 	int (*flush)(void *native);
 	int (*sync)(void *native);
 	void (*destroy)(void *native);
+#ifdef SEGL_INFLIGHT
 	int inflight;
+#endif
 };
 typedef void (*segl_native_append_t)(EGLNative_t *native);
 
