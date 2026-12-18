@@ -80,6 +80,7 @@ struct EGL_s
 	GLBuffer_t *fifo;
 	GLBuffer_t *fifoend;
 	int nfifos;
+	int fence;
 };
 
 #ifndef EGL_KHR_image
@@ -749,6 +750,71 @@ static int _egl_popbuffer(EGL_t *dev)
 	return buffer->id;
 }
 
+#ifdef EGL_KHR_fence_sync
+static PFNEGLCREATESYNCKHRPROC _eglCreateSyncKHR = NULL;
+static PFNEGLDESTROYSYNCKHRPROC _eglDestroySyncKHR = NULL;
+static PFNEGLCLIENTWAITSYNCKHRPROC _eglClientWaitSyncKHR = NULL;
+#endif
+
+static int _egl_initfence(EGL_t *dev, GL_Buffer_t *out)
+{
+	if (out == NULL)
+		return 0;
+#ifdef EGL_KHR_fence_sync
+	if (_egl_hasextension(dev->egldisplay, "EGL_KHR_fence_sync"))
+	{
+		_eglCreateSyncKHR = (void *)eglGetProcAddress("eglCreateSyncKHR");
+		_eglDestroySyncKHR = (void *)eglGetProcAddress("eglDestroySyncKHR");
+		_eglClientWaitSyncKHR = (void *)eglGetProcAddress("eglClientWaitSyncKHR");
+		if (_eglCreateSyncKHR && _eglDestroySyncKHR && _eglClientWaitSyncKHR)
+		{
+			dbg("segl: %s waits the rendering with EGL fences", dev->config->parent.name);
+			return 1;
+		}
+	}
+#endif
+	warn("segl: EGL_KHR_fence_sync not available, %s doesn't wait the end of the rendering",
+		dev->config->parent.name);
+	return 0;
+}
+
+static void _egl_createfence(EGL_t *dev, GLBuffer_t *out)
+{
+#ifdef EGL_KHR_fence_sync
+	EGLSyncKHR sync = _eglCreateSyncKHR(dev->egldisplay, EGL_SYNC_FENCE_KHR, NULL);
+	if (sync == EGL_NO_SYNC_KHR)
+	{
+		err("segl: fence error %#x", eglGetError());
+		return;
+	}
+	if (dev->program_ops->flush)
+		dev->program_ops->flush(dev->programs);
+	out->sync = sync;
+#endif
+}
+
+static void _egl_destroyfence(EGL_t *dev, GLBuffer_t *out)
+{
+#ifdef EGL_KHR_fence_sync
+	if (out->sync && _eglDestroySyncKHR)
+		_eglDestroySyncKHR(dev->egldisplay, out->sync);
+#endif
+	out->sync = NULL;
+}
+
+static void _egl_waitfence(EGL_t *dev, GLBuffer_t *out)
+{
+#ifdef EGL_KHR_fence_sync
+	if (out->sync == NULL || _eglClientWaitSyncKHR == NULL)
+		return;
+	EGLint ret = _eglClientWaitSyncKHR(dev->egldisplay, out->sync,
+			EGL_SYNC_FLUSH_COMMANDS_BIT_KHR, 1000000000ULL);
+	if (ret != EGL_CONDITION_SATISFIED_KHR)
+		err("segl: %s buffer %d rendering not finished (%#x)", dev->config->parent.name, out->id, ret);
+#endif
+	_egl_destroyfence(dev, out);
+}
+
 EXT_API int segl_start(EGL_t *dev)
 {
 	if (dev->type == device_input)
@@ -770,6 +836,7 @@ EXT_API int segl_start(EGL_t *dev)
 		out = dev->dup->export->out(dev->dup->export_ctx);
 	_egl_makecurrent(dev);
 	dev->program_ops->setup(dev->programs, out);
+	dev->fence = _egl_initfence(dev, out);
 	return 0;
 }
 
@@ -787,10 +854,16 @@ static int _egl_flushfifo(EGL_t *dev)
 #ifndef SEGL_FASTGPU
 	_egl_makecurrent(dev);
 #endif
+	EGL_t *dup = dev->dup;
 	GLBuffer_t *out = NULL;
-	if (dev->dup)
+	if (dup)
 	{
-		out = _egl_firstqueuedbuffer(dev->dup);
+		out = _egl_firstqueuedbuffer(dup);
+		if (out)
+			out->state = reserved;
+		buffer->out = out;
+		if (dup->export->submit && dup->export->submit(dup->export_ctx, out))
+			goto drop;
 	}
 	dev->program_ops->run(dev->programs, buffer->private);
 	errno = 0;
@@ -798,22 +871,30 @@ static int _egl_flushfifo(EGL_t *dev)
 		err("EGL swapbuffers error %m");
 	// errno is set to EAGAIN after eglSwapBuffers
 	errno = 0;
-	if (!dev->native->flush(dev->native_ctx, out))
+	if (out && dev->fence)
+		_egl_createfence(dev, out);
+	if (dev->native->flush(dev->native_ctx))
+		goto drop;
+	buffer->state = ready;
+	if (out && _egl_pushbuffer(dup, out->id) > 0)
+		out->state = ready;
+	else if (dup)
 	{
-		buffer->state = ready;
-		if (out && _egl_pushbuffer(dev->dup, out->id) > 0)
-			out->state = ready;
-		else if (dev->dup)
-		{
-			dbg("segl: %s frame dropped, no free buffer", dev->config->parent.name);
-		}
-	}
-	else
-	{
-		buffer->state = dequeued;
-		return -1;
+		if (out)
+			out->state = queued;
+		dbg("segl: %s frame dropped, no free buffer", dev->config->parent.name);
 	}
 	return 0;
+
+drop:
+	if (out)
+	{
+		_egl_destroyfence(dev, out);
+		out->state = queued;
+	}
+	buffer->out = NULL;
+	buffer->state = dequeued;
+	return -1;
 }
 
 EXT_API int segl_queue(EGL_t *dev, int id, void *mem, size_t bytesused, int flags)
@@ -854,6 +935,7 @@ EXT_API int segl_dequeue(EGL_t *dev, void **mem, size_t *bytesused, int *flags)
 		if (id < 0)
 			return -1;
 		GLBuffer_t *buffer = &dev->buffers[id];
+		_egl_waitfence(dev, buffer);
 		dev->export->flush(dev->export_ctx, buffer);
 		if (mem)
 			*mem = buffer->memory;
@@ -870,6 +952,7 @@ EXT_API int segl_dequeue(EGL_t *dev, void **mem, size_t *bytesused, int *flags)
 		return -1;
 	GLBuffer_t *buffer = &dev->buffers[id];
 	buffer->state = dequeued;
+	buffer->out = NULL;
 
 #ifndef SEGL_FASTGPU
 	_egl_makecurrent(dev);
@@ -912,6 +995,13 @@ GLProgram_t *segl_program(EGL_t *dev)
 EXT_API void segl_destroy(EGL_t *dev)
 {
 	_egl_makecurrent(dev);
+	for (int i = 0; i < dev->nbuffers; i++)
+	{
+		_egl_destroyfence(dev, &dev->buffers[i]);
+		_egl_releasebuffer(dev,i);
+	}
+	if (dev->export_ctx)
+		dev->export->destroy(dev->export_ctx);
 	if (dev->type != device_input)
 	{
 		dev->program_ops->destroy(dev->programs);
@@ -919,14 +1009,8 @@ EXT_API void segl_destroy(EGL_t *dev)
 		eglDestroyContext(dev->egldisplay, dev->eglcontext);
 		dev->native->destroy(dev->native_ctx);
 	}
-	for (int i = 0; i < dev->nbuffers; i++)
-	{
-		_egl_releasebuffer(dev,i);
-	}
 	if (dev->arraybuffers)
 		free(dev->arraybuffers);
-	if (dev->export_ctx)
-		dev->export->destroy(dev->export_ctx);
 	if (dev->config->program)
 		free(dev->config->program);
 	if (dev->config->device)

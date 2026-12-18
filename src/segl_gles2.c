@@ -867,6 +867,11 @@ static int glprog_run(GLProgram_t *program, GL_Buffer_t *buffer)
 	return _glprog_run(program, buffer, NULL);
 }
 
+static void glprog_flush(GLProgram_t *program)
+{
+	glFlush();
+}
+
 static void glprog_stop(GLProgram_t *program, GL_Buffer_t *buffer)
 {
 	glUseProgram(0);
@@ -1559,6 +1564,7 @@ static EGLProg_ops_t _gles2_ops = {
 	},
 	.run = glprog_run,
 	.stop = glprog_stop,
+	.flush = glprog_flush,
 	.setuniform = glprog_setuniform,
 	.destroy = glprog_destroy,
 	.loadjsonsetting = glprog_loadjsonsetting,

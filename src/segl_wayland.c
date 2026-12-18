@@ -93,7 +93,7 @@ static int native_fd(void *native_ctx)
 	return -1;
 }
 
-static int native_flush(void *native_ctx, GLBuffer_t *buffer)
+static int native_flush(void *native_ctx)
 {
 	SEGLNative_ctx_t *ctx = (SEGLNative_ctx_t*)native_ctx;
 	if (wl_display_dispatch(ctx->display) == -1)
