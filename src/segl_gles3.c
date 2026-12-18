@@ -515,13 +515,6 @@ static GL_Buffer_t *_glbuffer_createout(GLProgram_t *program, const char *name)
 	return out;
 }
 
-static void _glbuffer_destroyout(GL_Buffer_t *buffer)
-{
-	glDeleteFramebuffers(1, &buffer->fbo);
-	glDeleteTextures(1, &buffer->texture);
-	free(buffer);
-}
-
 static GL_Buffer_t *gltexture_create(GLProgram_t *program, const char *name, const char *src)
 {
 	if (src && !strcmp("out", src))
@@ -577,6 +570,12 @@ static uint32_t gltexture_framebuffer(GL_Buffer_t *glbuffer)
 
 static void gltexture_destroy(GL_Buffer_t *glbuffer)
 {
+	if (glbuffer == NULL)
+		return;
+	if (glbuffer->fbo)
+		glDeleteFramebuffers(1, &glbuffer->fbo);
+	if (glbuffer->texture)
+		glDeleteTextures(1, &glbuffer->texture);
 	free(glbuffer);
 }
 
@@ -674,8 +673,8 @@ static void glprog_destroy(GLProgram_t *program)
 		free(program->out);
 	}
 #else
-	if (program->out)
-		_glbuffer_destroyout(program->out);
+	if (program->next && program->out)
+		gltexture_destroy(program->out);
 #endif
 	free(program->config);
 	GLProgram_Uniform_t *uniform = program->controls;
