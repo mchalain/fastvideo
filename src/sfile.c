@@ -5,7 +5,6 @@
 #include <fcntl.h>
 #include <string.h>
 #include <sys/stat.h>
-#include <sys/mman.h>
 #include <errno.h>
 
 #ifdef HAVE_JANSSON
@@ -438,13 +437,13 @@ EXT_API int sfile_queue(File_t *dev, int index, void *mem, size_t bytesused, int
 	}
 	if (dev->type == device_output)
 	{
-		void *mapped = MAP_FAILED;
+		void *mapped = SDMABUF_FAILED;
 		if (buffer->dma_buf > 0)
 		{
 			if (sdmabuf_sync(buffer->dma_buf, 1) < 0)
 				warn("sfile: dmabuf sync start error %m");
 			mapped = sdmabuf_map(buffer->dma_buf, buffer->size, 0);
-			if (mapped != MAP_FAILED)
+			if (mapped != SDMABUF_FAILED)
 				mem = mapped;
 		}
 		if (mem == NULL)
@@ -461,7 +460,7 @@ EXT_API int sfile_queue(File_t *dev, int index, void *mem, size_t bytesused, int
 			ret = dev->ops->send(dev->ctx, dev->header, dev->headerlen, Proto_More);
 		if (ret >= 0)
 			ret = dev->ops->send(dev->ctx, sendmem, sendlen, 0);
-		if (mapped != MAP_FAILED)
+		if (mapped != SDMABUF_FAILED)
 			sdmabuf_unmap(mapped, buffer->size);
 		if (buffer->dma_buf > 0 && sdmabuf_sync(buffer->dma_buf, 0) < 0)
 			warn("sfile: dmabuf sync end error %m");
