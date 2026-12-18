@@ -70,6 +70,7 @@ struct EGLExportDRMWriteback_s
 	int fd;
 	uint32_t connector_id;
 	EGLWritebackBuffer_t *pending;
+	uint32_t fourcc;
 };
 
 static struct drm_s {
@@ -1019,6 +1020,44 @@ EGLNative_t eglnative_drm =
 };
 /*****************************************************************************/
 #ifndef SEGL_DRM_DISABLE_ATOMIC_COMMIT
+/**
+ * the DRM format written by the writeback connector for the requested format.
+ * The request may use the V4L2 name of the format (RGB3 is the DRM BG24),
+ * the equivalences are the otherfourcc of g_formats.
+ * Returns 0 if the connector does not write this format.
+ */
+static uint32_t _egl_writeback_format(int fd, uint32_t connector_id, uint32_t request)
+{
+	uint32_t found = 0;
+	drmModeObjectProperties *props = drmModeObjectGetProperties(fd, connector_id, DRM_MODE_OBJECT_CONNECTOR);
+	for (uint32_t i = 0; props && !found && i < props->count_props; i++)
+	{
+		drmModePropertyRes *prop = drmModeGetProperty(fd, props->props[i]);
+		if (prop && !strcmp(prop->name, "WRITEBACK_PIXEL_FORMATS"))
+		{
+			drmModePropertyBlobRes *blob = drmModeGetPropertyBlob(fd, props->prop_values[i]);
+			const uint32_t *formats = blob? blob->data : NULL;
+			for (uint32_t j = 0; formats && !found && j < blob->length / sizeof(*formats); j++)
+			{
+				if (formats[j] == request)
+					found = formats[j];
+				for (int k = 0; !found && k < sizeof(g_formats)/sizeof(*g_formats); k++)
+				{
+					if (g_formats[k].fourcc == formats[j] && g_formats[k].otherfourcc == request)
+						found = formats[j];
+				}
+			}
+			if (blob)
+				drmModeFreePropertyBlob(blob);
+		}
+		if (prop)
+			drmModeFreeProperty(prop);
+	}
+	if (props)
+		drmModeFreeObjectProperties(props);
+	return found;
+}
+
 static void *_egl_export_create(EGL_t *dev, EGLDisplay eglDisplay, EGLContext eglContext)
 {
 	drmModeRes *resources;
@@ -1051,8 +1090,23 @@ static void *_egl_export_create(EGL_t *dev, EGLDisplay eglDisplay, EGLContext eg
 		return NULL;
 	}
 
+	const EGLConfig_t *config = segl_config(dev);
+	uint32_t request = config->parent.fourcc;
+	if (!request)
+		request = FOURCC_XR24;
+	uint32_t fourcc = _egl_writeback_format(drm.fd, connector->connector_id, request);
+	if (!fourcc)
+	{
+		err("segl: drm writeback does not support %.4s", (char *)&request);
+		drmModeFreeConnector(connector);
+		drmModeFreeResources(resources);
+		return NULL;
+	}
+	dbg("segl: drm writeback %.4s for %.4s", (char *)&fourcc, (char *)&request);
+
 	EGLExportDRMWriteback_t *ctx = calloc(1, sizeof(*ctx));
-	ctx->config = segl_config(dev);
+	ctx->config = config;
+	ctx->fourcc = fourcc;
 	/// keep open the fd for clean destroying
 	ctx->fd = dup(drm.fd);
 
@@ -1085,9 +1139,7 @@ static int _egl_export_setbuffer(void *arg, GLBuffer_t *buffer)
 
 	uint32_t width = ctx->config->parent.width;
 	uint32_t height = ctx->config->parent.height;
-	uint32_t fourcc = ctx->config->parent.fourcc;
-	if (!fourcc)
-		fourcc = FOURCC_XR24;
+	uint32_t fourcc = ctx->fourcc;
 	/// the writeback framebuffer has the size of the CRTC
 	if (width != drm.mode.hdisplay || height != drm.mode.vdisplay)
 	{
@@ -1096,10 +1148,22 @@ static int _egl_export_setbuffer(void *arg, GLBuffer_t *buffer)
 		return -1;
 	}
 
+	uint32_t bpp = 32;
+	switch (fourcc)
+	{
+	case DRM_FORMAT_RGB888:
+	case DRM_FORMAT_BGR888:
+		bpp = 24;
+	break;
+	case DRM_FORMAT_RGB565:
+	case DRM_FORMAT_BGR565:
+		bpp = 16;
+	break;
+	}
 	uint32_t handle = 0;
 	uint64_t size = 0;
 	uint32_t pitch = 0;
-	if (drmModeCreateDumbBuffer(ctx->fd, width, height, 32, 0, &handle, &pitch, &size))
+	if (drmModeCreateDumbBuffer(ctx->fd, width, height, bpp, 0, &handle, &pitch, &size))
 	{
 		err("segl: drm dumb buffer %ux%u error %m", width, height);
 		return -1;
