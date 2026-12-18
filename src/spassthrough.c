@@ -256,13 +256,20 @@ static int _passthrough_createbuffers(Passthrough_t *dev, int nmems, void **mems
 	{
 		if (copy)
 		{
+			void *dmamem = SDMABUF_FAILED;
 			if (dmabufs &&
-				(tdmabufs[i] = sdmabuf_create(spassthrough, dev->size)) > 0)
+				(tdmabufs[i] = sdmabuf_create(spassthrough, dev->size)) > 0 &&
+				(dmamem = sdmabuf_map(tdmabufs[i], dev->size, 1)) == SDMABUF_FAILED)
+			{
+				sdmabuf_destroy(tdmabufs[i]);
+				tdmabufs[i] = -1;
+			}
+			if (dmamem != SDMABUF_FAILED)
 			{
 				dmabufs = tdmabufs;
 				if (!tmems)
 					tmems = calloc(dev->nbuffers, sizeof(*tmems));
-				tmems[i] = sdmabuf_map(tdmabufs[i], dev->size, 1);
+				tmems[i] = dmamem;
 				mems = tmems;
 			}
 			else if (mems && (tmems[i] = malloc(dev->size)) != NULL)
@@ -334,7 +341,7 @@ static void _passthrough_freebuffers(Passthrough_t *dev)
 	for (int i = 0; i < dev->nbuffers; i++)
 	{
 		if (dev->buffers[i].dma_buf && dev->buffers[i].mem &&
-			dev->buffers[i].mem != (void *)(long)-1)
+			dev->buffers[i].mem != SDMABUF_FAILED)
 			sdmabuf_unmap(dev->buffers[i].mem, dev->buffers[i].size);
 	}
 	free(dev->buffers);
@@ -418,7 +425,7 @@ EXT_API int spassthrough_requestbuffer(Passthrough_t *dev, enum buf_type_e t, ..
 			for (int i = 0; i < ntargets; i++)
 			{
 				dev->buffers[i].mem = sdmabuf_map(dev->buffers[i].dma_buf, size, 0); /// the write argument should be 0
-				if (dev->buffers[i].mem == (void *)(long)-1)
+				if (dev->buffers[i].mem == SDMABUF_FAILED)
 				{
 					err("spassthrough: impossible to map the input buffer");
 					_passthrough_freebuffers(dev);
