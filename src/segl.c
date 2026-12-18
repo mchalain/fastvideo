@@ -1229,9 +1229,9 @@ EXT_API void segl_destroy(EGL_t *dev)
 	}
 	if (dev->arraybuffers)
 		free(dev->arraybuffers);
-	if (dev->config->program)
+	if (dev->dup == NULL && dev->config->program)
 		free(dev->config->program);
-	if (dev->config->device)
+	if (dev->dup == NULL && dev->config->device)
 		free(dev->config->device);
 	if (dev->config)
 		free(dev->config);
