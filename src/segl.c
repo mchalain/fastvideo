@@ -805,7 +805,7 @@ static int _egl_initfence(EGL_t *dev, GL_Buffer_t *out)
 		_eglClientWaitSyncKHR = (void *)eglGetProcAddress("eglClientWaitSyncKHR");
 		if (_eglCreateSyncKHR && _eglDestroySyncKHR && _eglClientWaitSyncKHR)
 		{
-#if defined(EGL_ANDROID_native_fence_sync) && defined(SEGL_INFLIGHT)
+#if defined(EGL_ANDROID_native_fence_sync) && (defined(SEGL_INFLIGHT) || defined(SEGL_FENCEFD))
 			if (_egl_hasextension(dev->egldisplay, "EGL_ANDROID_native_fence_sync"))
 				_eglDupNativeFenceFDANDROID = (void *)eglGetProcAddress("eglDupNativeFenceFDANDROID");
 			if (_eglDupNativeFenceFDANDROID)
@@ -886,6 +886,21 @@ static int _egl_waitfence(EGL_t *dev, GLBuffer_t *buffer)
 	_egl_destroyfence(dev, buffer);
 	return 0;
 }
+
+#if !defined(SEGL_INFLIGHT) && defined(SEGL_FENCEFD)
+static int _egl_inputdone(EGL_t *dev, GLBuffer_t *buffer)
+{
+#ifdef EGL_KHR_fence_sync
+	GLBuffer_t *out = buffer->out;
+	if (dev->fence != SEGL_FENCE_NATIVE || out == NULL || out->sync == NULL)
+		return 1;
+	EGLint ret = _eglClientWaitSyncKHR(dev->egldisplay, out->sync, 0, 0);
+	return (ret != EGL_TIMEOUT_EXPIRED_KHR);
+#else
+	return 1;
+#endif
+}
+#endif
 
 EXT_API int segl_start(EGL_t *dev)
 {
@@ -1071,7 +1086,8 @@ EXT_API int segl_dequeue(EGL_t *dev, void **mem, size_t *bytesused, int *flags)
 	if (dev->type == device_input)
 	{
 #ifndef SEGL_INFLIGHT
-		/// blocks until the end of the rendering of the oldest buffer
+		/// the end of the rendering of the oldest buffer,
+		/// blocking without SEGL_FENCEFD, with the fence fd otherwise
 		if (dev->fifo && _egl_waitfence(dev, dev->fifo) < 0)
 			return -1;
 #endif
@@ -1091,6 +1107,13 @@ EXT_API int segl_dequeue(EGL_t *dev, void **mem, size_t *bytesused, int *flags)
 		return buffer->id;
 	}
 #ifndef SEGL_INFLIGHT
+#ifdef SEGL_FENCEFD
+	if (dev->fifo && !_egl_inputdone(dev, dev->fifo))
+	{
+		errno = EAGAIN;
+		return -1;
+	}
+#endif
 #else
 	GLBuffer_t *buffer = dev->fifo;
 	if (buffer && buffer->state == queued && _egl_flushfifo(dev) < 0)
@@ -1144,6 +1167,12 @@ EXT_API int segl_dequeue(EGL_t *dev, void **mem, size_t *bytesused, int *flags)
 EXT_API int segl_fd(EGL_t *dev, int writer)
 {
 #ifndef SEGL_INFLIGHT
+#ifdef SEGL_FENCEFD
+	if (dev->type == device_input && !writer && dev->fifo && dev->fifo->sync && dev->fifo->syncfd >= 0)
+		return dev->fifo->syncfd;
+	if (dev->type != device_input && writer == 2 && dev->fifo && !_egl_inputdone(dev, dev->fifo))
+		return dev->fifo->out->syncfd;
+#endif
 #else
 	if (dev->type != device_input && dev->fence == SEGL_FENCE_NATIVE && writer)
 	{
