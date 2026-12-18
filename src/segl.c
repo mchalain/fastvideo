@@ -81,6 +81,8 @@ struct EGL_s
 	GLBuffer_t *fifoend;
 	int nfifos;
 	int fence;
+	int depth;
+	int ninflight;
 };
 
 #ifndef EGL_KHR_image
@@ -800,7 +802,7 @@ static int _egl_initfence(EGL_t *dev, GL_Buffer_t *out)
 	return 0;
 }
 
-static void _egl_createfence(EGL_t *dev, GLBuffer_t *out)
+static void _egl_createfence(EGL_t *dev, GLBuffer_t *buffer)
 {
 #ifdef EGL_KHR_fence_sync
 	EGLSyncKHR sync = _eglCreateSyncKHR(dev->egldisplay, EGL_SYNC_FENCE_KHR, NULL);
@@ -809,9 +811,10 @@ static void _egl_createfence(EGL_t *dev, GLBuffer_t *out)
 		err("segl: fence error %#x", eglGetError());
 		return;
 	}
+	/// the swap of a pbuffer does nothing: sends the commands to the GPU now
 	if (dev->program_ops->flush)
 		dev->program_ops->flush(dev->programs);
-	out->sync = sync;
+	buffer->sync = sync;
 #endif
 }
 
@@ -824,17 +827,17 @@ static void _egl_destroyfence(EGL_t *dev, GLBuffer_t *out)
 	out->sync = NULL;
 }
 
-static void _egl_waitfence(EGL_t *dev, GLBuffer_t *out)
+static void _egl_waitfence(EGL_t *dev, GLBuffer_t *buffer)
 {
 #ifdef EGL_KHR_fence_sync
-	if (out->sync == NULL || _eglClientWaitSyncKHR == NULL)
+	if (buffer->sync == NULL || _eglClientWaitSyncKHR == NULL)
 		return;
-	EGLint ret = _eglClientWaitSyncKHR(dev->egldisplay, out->sync,
+	EGLint ret = _eglClientWaitSyncKHR(dev->egldisplay, buffer->sync,
 			EGL_SYNC_FLUSH_COMMANDS_BIT_KHR, 1000000000ULL);
 	if (ret != EGL_CONDITION_SATISFIED_KHR)
-		err("segl: %s buffer %d rendering not finished (%#x)", dev->config->parent.name, out->id, ret);
+		err("segl: %s buffer %d rendering not finished (%#x)", dev->config->parent.name, buffer->id, ret);
 #endif
-	_egl_destroyfence(dev, out);
+	_egl_destroyfence(dev, buffer);
 }
 
 EXT_API int segl_start(EGL_t *dev)
@@ -859,6 +862,18 @@ EXT_API int segl_start(EGL_t *dev)
 	_egl_makecurrent(dev);
 	dev->program_ops->setup(dev->programs, out);
 	dev->fence = _egl_initfence(dev, out);
+	dev->depth = 1;
+	dev->ninflight = 0;
+	if (dev->fence && dev->config->inflight > 1)
+	{
+		dev->depth = dev->config->inflight;
+		if (dev->native->inflight >= 0 && dev->depth > dev->native->inflight)
+			dev->depth = (dev->native->inflight > 0)? dev->native->inflight : 1;
+	}
+	else if (dev->config->inflight > 1)
+		warn("segl: %s renders only 1 image at the same time without fence", dev->config->parent.name);
+	if (dev->depth > 1)
+		dbg("segl: %s renders up to %d images at the same time", dev->config->parent.name, dev->depth);
 	return 0;
 }
 
@@ -873,6 +888,9 @@ EXT_API int segl_stop(EGL_t *dev)
 static int _egl_flushfifo(EGL_t *dev)
 {
 	GLBuffer_t *buffer = dev->fifo;
+	for (; buffer != NULL && buffer->state != queued; buffer = buffer->next);
+	if (buffer == NULL || dev->ninflight >= dev->depth)
+		return 0;
 #ifndef SEGL_FASTGPU
 	_egl_makecurrent(dev);
 #endif
@@ -893,29 +911,20 @@ static int _egl_flushfifo(EGL_t *dev)
 		err("EGL swapbuffers error %m");
 	// errno is set to EAGAIN after eglSwapBuffers
 	errno = 0;
-	if (out && dev->fence)
-		_egl_createfence(dev, out);
+	if (dev->fence)
+		_egl_createfence(dev, buffer);
 	if (dev->native->flush(dev->native_ctx))
 		goto drop;
-	buffer->state = ready;
-	if (out && _egl_pushbuffer(dup, out->id) > 0)
-		out->state = ready;
-	else if (dup)
-	{
-		if (out)
-			out->state = queued;
-		dbg("segl: %s frame dropped, no free buffer", dev->config->parent.name);
-	}
-	return 0;
+	buffer->state = rendering;
+	dev->ninflight++;
+	/// the next images of the fifo
+	return _egl_flushfifo(dev);
 
 drop:
+	_egl_destroyfence(dev, buffer);
 	if (out)
-	{
-		_egl_destroyfence(dev, out);
 		out->state = queued;
-	}
 	buffer->out = NULL;
-	buffer->state = dequeued;
 	return -1;
 }
 
@@ -943,8 +952,12 @@ EXT_API int segl_queue(EGL_t *dev, int id, void *mem, size_t bytesused, int flag
 	int ret = _egl_pushbuffer(dev, id);
 	if (ret < 0)
 		return -1;
-	if (ret == 1)
-		return _egl_flushfifo(dev);
+	buffer->out = NULL;
+	if (_egl_flushfifo(dev) < 0)
+	{
+		err("segl: %s rendering error", dev->config->parent.name);
+		return -1;
+	}
 	return 0;
 }
 
@@ -957,7 +970,6 @@ EXT_API int segl_dequeue(EGL_t *dev, void **mem, size_t *bytesused, int *flags)
 		if (id < 0)
 			return -1;
 		GLBuffer_t *buffer = &dev->buffers[id];
-		_egl_waitfence(dev, buffer);
 		dev->export->flush(dev->export_ctx, buffer);
 		if (mem)
 			*mem = buffer->memory;
@@ -969,22 +981,41 @@ EXT_API int segl_dequeue(EGL_t *dev, void **mem, size_t *bytesused, int *flags)
 		buffer->state = dequeued;
 		return buffer->id;
 	}
-	int id = _egl_popbuffer(dev);
-	if (id < 0)
+	GLBuffer_t *buffer = dev->fifo;
+	if (buffer && buffer->state == queued && _egl_flushfifo(dev) < 0)
 		return -1;
-	GLBuffer_t *buffer = &dev->buffers[id];
-	buffer->state = dequeued;
-	buffer->out = NULL;
-
+	if (buffer == NULL || buffer->state != rendering)
+	{
+		errno = EAGAIN;
+		return -1;
+	}
 #ifndef SEGL_FASTGPU
 	_egl_makecurrent(dev);
 #endif
+	/// waits the end of the oldest image only, the next ones go on rendering
+	_egl_waitfence(dev, buffer);
 	dev->program_ops->stop(dev->programs, buffer->private);
 	if (dev->native->sync(dev->native_ctx) < 0)
 		return -1;
-	if (dev->nfifos > 0 && _egl_flushfifo(dev))
+	buffer->state = ready;
+	dev->ninflight--;
+	GLBuffer_t *out = buffer->out;
+	buffer->out = NULL;
+	if (out && _egl_pushbuffer(dev->dup, out->id) > 0)
+		out->state = ready;
+	else if (dev->dup)
+	{
+		if (out)
+			out->state = queued;
+		dbg("segl: %s frame dropped, no free buffer", dev->config->parent.name);
+	}
+	int id = _egl_popbuffer(dev);
+	if (id < 0)
 		return -1;
-
+	buffer->state = dequeued;
+	if (_egl_flushfifo(dev) < 0)
+		return -1;
+	errno = 0;
 	return id;
 }
 
@@ -1077,6 +1108,9 @@ DeviceConf_t * segl_createconfig(const char *name)
 	const char *nbuffers = sconfig_option(name, "nbuffers=");
 	if (nbuffers)
 		devconfig->nbuffers = strtol(nbuffers + 9, NULL, 10);
+	const char *inflight = sconfig_option(name, "inflight=");
+	if (inflight)
+		devconfig->inflight = strtol(inflight + 9, NULL, 10);
 	return (DeviceConf_t *)devconfig;
 }
 
@@ -1201,6 +1235,9 @@ int segl_loadjsonconfiguration(void *arg, void *entry)
 	json_t *nbuffers = json_object_get(jconfig, "nbuffers");
 	if (nbuffers && config->nbuffers == MAX_BUFFERS && json_is_integer(nbuffers))
 		config->nbuffers = json_integer_value(nbuffers);
+	json_t *inflight = json_object_get(jconfig, "inflight");
+	if (inflight && config->inflight == 0 && json_is_integer(inflight))
+		config->inflight = json_integer_value(inflight);
 
 	return 0;
 }
