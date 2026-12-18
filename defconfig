@@ -21,5 +21,9 @@ SEGL_FASTGPU=n
 # images rendered at the same time (option inflight=N),
 # the main loop waits the rendering with the fence file descriptor
 SEGL_INFLIGHT=n
+# one image rendered at a time, the next device waits the end of the rendering
+# with the fence file descriptor instead of blocking the main loop
+# (without effect with SEGL_INFLIGHT, which uses the fence file descriptor too)
+SEGL_FENCEFD=n
 
 SPASSTHROUGH_ASYNCHRO=n
