@@ -116,7 +116,7 @@ typedef GLProgram_t *(*glprog_create_t)(EGLConfig_Program_t *config, uint32_t wi
 typedef int (*glprog_setup_t)(GLProgram_t *program, GL_Buffer_t *out);
 typedef GL_Buffer_t *(*glbuffer_create_t)(GLProgram_t *program, const char *name, const char *src);
 typedef void (*glbuffer_attach_t)(GL_Buffer_t *glbuffer, EGLImageKHR image);
-typedef EGLImage (*glbuffer_getimage_t)(GL_Buffer_t *buffer, EGLDisplay egldisplay, EGLContext eglcontext);
+typedef uint32_t (*glbuffer_framebuffer_t)(GL_Buffer_t *glbuffer);
 typedef void (*glbuffer_destroy_t)(GL_Buffer_t *glbuffer);
 typedef uint32_t (*glbuffer_id_t)(GL_Buffer_t *glbuffer);
 typedef int (*glprog_run_t)(GLProgram_t *program, GL_Buffer_t *buffer);
@@ -135,8 +135,8 @@ struct EGLProg_ops_s
 	struct {
 		glbuffer_create_t create;
 		glbuffer_attach_t attach;
-		glbuffer_getimage_t getimage;
 		glbuffer_id_t id;
+		glbuffer_framebuffer_t framebuffer; ///< optional
 		glbuffer_destroy_t destroy;
 	} buffer;
 	glprog_run_t run;

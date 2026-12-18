@@ -633,20 +633,6 @@ static GL_Buffer_t *_glbuffer_createout(GLProgram_t *program, const char *name)
 	return out;
 }
 
-static EGLImage glbuffer_getimage(GL_Buffer_t *buffer, EGLDisplay egldisplay, EGLContext eglcontext)
-{
-	const EGLint tattributes[] = {
-		EGL_IMAGE_PRESERVED, EGL_TRUE,
-		EGL_NONE,
-	};
-	const EGLint *attributes = tattributes;
-
-	/// eglCreateImage and eglCreateImageKHR have the same result
-	EGLImage image = eglCreateImageKHR(egldisplay, eglcontext,
-		buffer->egltarget, (void *)(long)buffer->texture, attributes);
-	return image;
-}
-
 static void glbuffer_destroy(GL_Buffer_t *buffer)
 {
 	glDeleteFramebuffers(1, &buffer->fbo);
@@ -808,6 +794,11 @@ static void gltexture_attachbuffer(GL_Buffer_t *glbuffer, uint32_t width, uint32
 static uint32_t gltexture_id(GL_Buffer_t *glbuffer)
 {
 	return glbuffer->texture;
+}
+
+static uint32_t gltexture_framebuffer(GL_Buffer_t *glbuffer)
+{
+	return glbuffer->fbo;
 }
 
 static void gltexture_destroy(GL_Buffer_t *glbuffer)
@@ -1563,7 +1554,7 @@ static EGLProg_ops_t _gles2_ops = {
 		.create = gltexture_create,
 		.attach = gltexture_attach,
 		.id = gltexture_id,
-		.getimage = glbuffer_getimage,
+		.framebuffer = gltexture_framebuffer,
 		.destroy = gltexture_destroy,
 	},
 	.run = glprog_run,

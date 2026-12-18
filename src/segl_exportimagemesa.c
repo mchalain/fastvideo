@@ -137,12 +137,62 @@ static GL_Buffer_t *_egl_export_out(void *arg)
 	return ctx->out;
 }
 
+static EGLImage _egl_export_image(EGLExportImageMesa_t *ctx)
+{
+	const EGLProg_ops_t *engine = segl_engine(ctx->egl);
+	GLuint fbo = 0;
+	if (ctx->out && engine->buffer.framebuffer)
+		fbo = engine->buffer.framebuffer(ctx->out);
+	if (fbo == 0)
+	{
+		err("segl: imagemesa needs the output framebuffer, not available with engine %s", engine->name);
+		return EGL_NO_IMAGE;
+	}
+
+	GLint binding = 0;
+	GLint type = GL_NONE;
+	GLint name = 0;
+	glGetIntegerv(GL_FRAMEBUFFER_BINDING, &binding);
+	glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+	glGetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+			GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE, &type);
+	if (type != GL_NONE)
+		glGetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+				GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME, &name);
+	glBindFramebuffer(GL_FRAMEBUFFER, binding);
+
+	EGLenum target;
+	switch (type)
+	{
+	/// GLES2 attaches only 2D textures (or a face of cube map, never used here)
+	case GL_TEXTURE:
+		target = EGL_GL_TEXTURE_2D_KHR;
+	break;
+	case GL_RENDERBUFFER:
+		target = EGL_GL_RENDERBUFFER_KHR;
+	break;
+	default:
+		err("segl: imagemesa framebuffer %u without color attachment", fbo);
+		return EGL_NO_IMAGE;
+	}
+
+	const EGLint attributes[] = {
+		EGL_IMAGE_PRESERVED_KHR, EGL_TRUE,
+		EGL_NONE,
+	};
+	EGLImage image = eglCreateImageKHR(ctx->egldisplay, ctx->eglcontext,
+			target, (EGLClientBuffer)(uintptr_t)name, attributes);
+	if (image == EGL_NO_IMAGE)
+		err("segl: imagemesa image of %s %d error %#x",
+			(type == GL_TEXTURE)? "texture" : "renderbuffer", name, eglGetError());
+	return image;
+}
+
 static int _egl_export_setbuffer(void *arg, GLBuffer_t *buffer)
 {
 	EGLExportImageMesa_t *ctx = (EGLExportImageMesa_t *)arg;
 
-	const EGLProg_ops_t *engine = segl_engine(ctx->egl);
-	EGLImage image = engine->buffer.getimage(ctx->out, ctx->egldisplay, ctx->eglcontext);
+	EGLImage image = _egl_export_image(ctx);
 	if (image == EGL_NO_IMAGE)
 		return -1;
 

@@ -570,6 +570,11 @@ static uint32_t gltexture_id(GL_Buffer_t *glbuffer)
 	return glbuffer->texture;
 }
 
+static uint32_t gltexture_framebuffer(GL_Buffer_t *glbuffer)
+{
+	return glbuffer->fbo;
+}
+
 static void gltexture_destroy(GL_Buffer_t *glbuffer)
 {
 	free(glbuffer);
@@ -686,6 +691,7 @@ static EGLProg_ops_t gles3_ops = {
 		.create = gltexture_create,
 		.attach = gltexture_attach,
 		.id = gltexture_id,
+		.framebuffer = gltexture_framebuffer,
 		.destroy = gltexture_destroy,
 	},
 	.run = glprog_run,
