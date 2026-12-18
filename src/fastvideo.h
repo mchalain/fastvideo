@@ -88,6 +88,7 @@ typedef enum {
 	invalid,
 	dequeued,
 	reserved,
+	rendering,
 	ready,
 	queued,
 } FrameBuffer_state_e;
