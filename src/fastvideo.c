@@ -223,9 +223,11 @@ int main_loop(FastVideoList_t *pipes)
 				fd = pipe->output->ops->eventfd(pipe->output->dev, 2);
 				if (fd > 0)
 					FD_SET(fd, &rfds);
+				maxfd = (fd > maxfd)?fd:maxfd;
 				fd = pipe->output->ops->eventfd(pipe->output->dev, 1);
 				if (fd > 0)
 					FD_SET(fd, &wfds);
+				maxfd = (fd > maxfd)?fd:maxfd;
 			}
 			if (pipe->input->ops->eventfd)
 			{
@@ -233,9 +235,11 @@ int main_loop(FastVideoList_t *pipes)
 				fd = pipe->input->ops->eventfd(pipe->input->dev, 0);
 				if (fd > 0)
 					FD_SET(fd, &rfds);
+				maxfd = (fd > maxfd)?fd:maxfd;
 				fd = pipe->input->ops->eventfd(pipe->input->dev, 1);
 				if (fd > 0)
 					FD_SET(fd, &wfds);
+				maxfd = (fd > maxfd)?fd:maxfd;
 			}
 		}
 		if (timerfd > 0)
