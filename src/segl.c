@@ -659,6 +659,8 @@ EXT_API EGL_t *segl_duplicate(EGL_t *dev, EGLConfig_t **pconfig)
 	memset(&(*pconfig)->parent, 0, sizeof((*pconfig)->parent));
 	sconfig_mergedefinition(&(*pconfig)->parent, &dev->config->transfer);
 	sconfig_mergedefinition(&(*pconfig)->parent, &dev->config->parent);
+	if (!dev->config->transfer.stride)
+		(*pconfig)->parent.stride = 0;
 	dup->config = *pconfig;
 	uint32_t width = dup->config->parent.width;
 	uint32_t height = dup->config->parent.height;
@@ -689,8 +691,23 @@ EXT_API EGL_t *segl_duplicate(EGL_t *dev, EGLConfig_t **pconfig)
 		dup->buffers[i].id = i;
 		dup->buffers[i].size = size;
 		dup->buffers[i].pitch = fformat->stride_factor[0];
-		dup->export->setbuffer(dup->export_ctx, &dup->buffers[i]);
+		if (dup->export->setbuffer(dup->export_ctx, &dup->buffers[i]) < 0)
+		{
+			err("segl: export %s not usable", dup->export->name);
+			/// release the buffers already given (and the failed one), then the export
+			for (int j = 0; j <= i; j++)
+				_egl_releasebuffer(dup, j);
+			dup->export->destroy(dup->export_ctx);
+			free(dup->buffers);
+			dev->dup = NULL;
+			free(dup);
+			return NULL;
+		}
 	}
+	/// the export may align the lines
+	if (dup->config->parent.stride == 0 && dup->nbuffers > 0 &&
+		dup->buffers[0].pitch >= width * fformat->stride_factor[0])
+		dup->config->parent.stride = dup->buffers[0].pitch;
 	if (dup->config->parent.modifiers == 0 && dup->nbuffers > 0 && dup->buffers[0].modifiers)
 	{
 		dup->config->parent.modifiers = dup->buffers[0].modifiers;
