@@ -248,7 +248,7 @@ static int _egl_export_setbuffer(void *arg, GLBuffer_t *buffer)
 		warn("segl: export format modifier unknown");
 		modifier = ctx->config->parent.modifiers;
 	}
-	if (((modifier < sizeof(uint32_t)) > sizeof(uint32_t)) != ctx->config->parent.modifiers)
+	if (ctx->config->parent.modifiers && modifier != ctx->config->parent.modifiers)
 	{
 		err("segl: export format modifier %#"PRIx64" differs from configuration %#"PRIx64"",
 			modifier, ctx->config->parent.modifiers);

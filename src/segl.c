@@ -691,6 +691,11 @@ EXT_API EGL_t *segl_duplicate(EGL_t *dev, EGLConfig_t **pconfig)
 		dup->buffers[i].pitch = fformat->stride_factor[0];
 		dup->export->setbuffer(dup->export_ctx, &dup->buffers[i]);
 	}
+	if (dup->config->parent.modifiers == 0 && dup->nbuffers > 0 && dup->buffers[0].modifiers)
+	{
+		dup->config->parent.modifiers = dup->buffers[0].modifiers;
+		warn("segl: export %s gives the format modifier %#"PRIx64, dup->export->name, dup->config->parent.modifiers);
+	}
 	return dup;
 }
 
