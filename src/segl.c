@@ -5,6 +5,7 @@
 #include <errno.h>
 #include <inttypes.h>
 #include <fcntl.h>
+#include <unistd.h>
 #include <sys/stat.h>
 
 #include <EGL/egl.h>
@@ -779,6 +780,16 @@ static PFNEGLCREATESYNCKHRPROC _eglCreateSyncKHR = NULL;
 static PFNEGLDESTROYSYNCKHRPROC _eglDestroySyncKHR = NULL;
 static PFNEGLCLIENTWAITSYNCKHRPROC _eglClientWaitSyncKHR = NULL;
 #endif
+#ifdef EGL_ANDROID_native_fence_sync
+static PFNEGLDUPNATIVEFENCEFDANDROIDPROC _eglDupNativeFenceFDANDROID = NULL;
+#endif
+
+enum
+{
+	SEGL_FENCE_NONE,
+	SEGL_FENCE_KHR,
+	SEGL_FENCE_NATIVE,
+};
 
 static int _egl_initfence(EGL_t *dev, GL_Buffer_t *out)
 {
@@ -792,20 +803,34 @@ static int _egl_initfence(EGL_t *dev, GL_Buffer_t *out)
 		_eglClientWaitSyncKHR = (void *)eglGetProcAddress("eglClientWaitSyncKHR");
 		if (_eglCreateSyncKHR && _eglDestroySyncKHR && _eglClientWaitSyncKHR)
 		{
+#ifdef EGL_ANDROID_native_fence_sync
+			if (_egl_hasextension(dev->egldisplay, "EGL_ANDROID_native_fence_sync"))
+				_eglDupNativeFenceFDANDROID = (void *)eglGetProcAddress("eglDupNativeFenceFDANDROID");
+			if (_eglDupNativeFenceFDANDROID)
+			{
+				dbg("segl: %s waits the rendering with EGL native fences", dev->config->parent.name);
+				return SEGL_FENCE_NATIVE;
+			}
+#endif
 			dbg("segl: %s waits the rendering with EGL fences", dev->config->parent.name);
-			return 1;
+			return SEGL_FENCE_KHR;
 		}
 	}
 #endif
 	warn("segl: EGL_KHR_fence_sync not available, %s doesn't wait the end of the rendering",
 		dev->config->parent.name);
-	return 0;
+	return SEGL_FENCE_NONE;
 }
 
 static void _egl_createfence(EGL_t *dev, GLBuffer_t *buffer)
 {
 #ifdef EGL_KHR_fence_sync
-	EGLSyncKHR sync = _eglCreateSyncKHR(dev->egldisplay, EGL_SYNC_FENCE_KHR, NULL);
+	EGLenum type = EGL_SYNC_FENCE_KHR;
+#ifdef EGL_ANDROID_native_fence_sync
+	if (dev->fence == SEGL_FENCE_NATIVE)
+		type = EGL_SYNC_NATIVE_FENCE_ANDROID;
+#endif
+	EGLSyncKHR sync = _eglCreateSyncKHR(dev->egldisplay, type, NULL);
 	if (sync == EGL_NO_SYNC_KHR)
 	{
 		err("segl: fence error %#x", eglGetError());
@@ -815,6 +840,16 @@ static void _egl_createfence(EGL_t *dev, GLBuffer_t *buffer)
 	if (dev->program_ops->flush)
 		dev->program_ops->flush(dev->programs);
 	buffer->sync = sync;
+	buffer->syncfd = -1;
+#ifdef EGL_ANDROID_native_fence_sync
+	/// the file descriptor exists only after the flush
+	if (dev->fence == SEGL_FENCE_NATIVE)
+	{
+		buffer->syncfd = _eglDupNativeFenceFDANDROID(dev->egldisplay, sync);
+		if (buffer->syncfd < 0)
+			err("segl: %s fence without file descriptor %#x", dev->config->parent.name, eglGetError());
+	}
+#endif
 #endif
 }
 
@@ -824,20 +859,30 @@ static void _egl_destroyfence(EGL_t *dev, GLBuffer_t *out)
 	if (out->sync && _eglDestroySyncKHR)
 		_eglDestroySyncKHR(dev->egldisplay, out->sync);
 #endif
+	if (out->sync && out->syncfd >= 0)
+		close(out->syncfd);
+	out->syncfd = -1;
 	out->sync = NULL;
 }
 
-static void _egl_waitfence(EGL_t *dev, GLBuffer_t *buffer)
+static int _egl_waitfence(EGL_t *dev, GLBuffer_t *buffer)
 {
 #ifdef EGL_KHR_fence_sync
 	if (buffer->sync == NULL || _eglClientWaitSyncKHR == NULL)
-		return;
+		return 0;
+	EGLTimeKHR timeout = (buffer->syncfd >= 0)? 0 : 1000000000ULL;
 	EGLint ret = _eglClientWaitSyncKHR(dev->egldisplay, buffer->sync,
-			EGL_SYNC_FLUSH_COMMANDS_BIT_KHR, 1000000000ULL);
+			EGL_SYNC_FLUSH_COMMANDS_BIT_KHR, timeout);
+	if (ret == EGL_TIMEOUT_EXPIRED_KHR && timeout == 0)
+	{
+		errno = EAGAIN;
+		return -1;
+	}
 	if (ret != EGL_CONDITION_SATISFIED_KHR)
 		err("segl: %s buffer %d rendering not finished (%#x)", dev->config->parent.name, buffer->id, ret);
 #endif
 	_egl_destroyfence(dev, buffer);
+	return 0;
 }
 
 EXT_API int segl_start(EGL_t *dev)
@@ -993,7 +1038,8 @@ EXT_API int segl_dequeue(EGL_t *dev, void **mem, size_t *bytesused, int *flags)
 	_egl_makecurrent(dev);
 #endif
 	/// waits the end of the oldest image only, the next ones go on rendering
-	_egl_waitfence(dev, buffer);
+	if (_egl_waitfence(dev, buffer) < 0)
+		return -1;
 	dev->program_ops->stop(dev->programs, buffer->private);
 	if (dev->native->sync(dev->native_ctx) < 0)
 		return -1;
@@ -1021,6 +1067,17 @@ EXT_API int segl_dequeue(EGL_t *dev, void **mem, size_t *bytesused, int *flags)
 
 EXT_API int segl_fd(EGL_t *dev, int writer)
 {
+	if (dev->type != device_input && dev->fence == SEGL_FENCE_NATIVE && writer)
+	{
+		/// the end of the oldest rendering wakes up the main loop (readable fd)
+		if (writer == 1)
+			return -1;
+		if (dev->nfifos == 0)
+			return 0;
+		if (dev->fifo->state == rendering && dev->fifo->sync && dev->fifo->syncfd >= 0)
+			return dev->fifo->syncfd;
+		return -1;
+	}
 	if (writer && dev->nfifos == 0)
 		return 0;
 	if (writer)
