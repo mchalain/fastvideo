@@ -58,6 +58,7 @@ struct GLBuffer_s
 	GLBuffer_t *next;
 	GLBuffer_t *out;
 	void *sync;
+	int syncfd;
 };
 
 typedef struct GLProgram_s GLProgram_t;
