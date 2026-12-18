@@ -127,6 +127,14 @@ static void *_egl_export_create(EGL_t *dev, EGLDisplay eglDisplay, EGLContext eg
 	GLProgram_t *prog = segl_program(ctx->egl);
 	const EGLProg_ops_t *engine = segl_engine(ctx->egl);
 	ctx->out = engine->buffer.create(prog, "export", "out");
+	if (ctx->out == NULL)
+	{
+		err("segl: imagemesa output buffer error");
+		free(ctx);
+		return NULL;
+	}
+	if (engine->setoutput == NULL)
+		warn("segl: imagemesa shares one image between the buffers with engine %s", engine->name);
 #endif
 	return ctx;
 }
@@ -137,12 +145,12 @@ static GL_Buffer_t *_egl_export_out(void *arg)
 	return ctx->out;
 }
 
-static EGLImage _egl_export_image(EGLExportImageMesa_t *ctx)
+static EGLImage _egl_export_image(EGLExportImageMesa_t *ctx, GL_Buffer_t *glbuffer)
 {
 	const EGLProg_ops_t *engine = segl_engine(ctx->egl);
 	GLuint fbo = 0;
-	if (ctx->out && engine->buffer.framebuffer)
-		fbo = engine->buffer.framebuffer(ctx->out);
+	if (glbuffer && engine->buffer.framebuffer)
+		fbo = engine->buffer.framebuffer(glbuffer);
 	if (fbo == 0)
 	{
 		err("segl: imagemesa needs the output framebuffer, not available with engine %s", engine->name);
@@ -191,8 +199,20 @@ static EGLImage _egl_export_image(EGLExportImageMesa_t *ctx)
 static int _egl_export_setbuffer(void *arg, GLBuffer_t *buffer)
 {
 	EGLExportImageMesa_t *ctx = (EGLExportImageMesa_t *)arg;
+	const EGLProg_ops_t *engine = segl_engine(ctx->egl);
 
-	EGLImage image = _egl_export_image(ctx);
+	GL_Buffer_t *glbuffer = ctx->out;
+	if (engine->setoutput)
+	{
+		glbuffer = engine->buffer.create(segl_program(ctx->egl), "export", "out");
+		if (glbuffer == NULL)
+		{
+			err("segl: imagemesa buffer %d error", buffer->id);
+			return -1;
+		}
+		buffer->private = glbuffer;
+	}
+	EGLImage image = _egl_export_image(ctx, glbuffer);
 	if (image == EGL_NO_IMAGE)
 		return -1;
 
@@ -252,6 +272,19 @@ static int _egl_export_setbuffer(void *arg, GLBuffer_t *buffer)
 	return 0;
 }
 
+static int _egl_export_submit(void *arg, GLBuffer_t *buffer)
+{
+	EGLExportImageMesa_t *ctx = (EGLExportImageMesa_t *)arg;
+	const EGLProg_ops_t *engine = segl_engine(ctx->egl);
+	if (engine->setoutput == NULL)
+		return 0;
+	GL_Buffer_t *glbuffer = ctx->out;
+	if (buffer && buffer->private)
+		glbuffer = buffer->private;
+	engine->setoutput(segl_program(ctx->egl), glbuffer);
+	return 0;
+}
+
 static int _egl_export_flush(void *arg, GLBuffer_t *buffer)
 {
 	return 0;
@@ -269,7 +302,11 @@ static int _egl_export_fd(void *arg)
 
 static void _egl_export_destroy(void *arg)
 {
-	free(arg);
+	EGLExportImageMesa_t *ctx = (EGLExportImageMesa_t *)arg;
+	const EGLProg_ops_t *engine = segl_engine(ctx->egl);
+	if (ctx->out)
+		engine->buffer.destroy(ctx->out);
+	free(ctx);
 }
 
 EGLExport_t export_imagemesa =
@@ -279,6 +316,7 @@ EGLExport_t export_imagemesa =
 	.out = _egl_export_out,
 	.fd = _egl_export_fd,
 	.setbuffer = _egl_export_setbuffer,
+	.submit = _egl_export_submit,
 	.releasebuffer = _egl_export_releasebuffer,
 	.flush = _egl_export_flush,
 	.destroy = _egl_export_destroy,
