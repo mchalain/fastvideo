@@ -69,6 +69,7 @@ struct EGLExportDRMWriteback_s
 	const EGLConfig_t *config;
 	int fd;
 	uint32_t connector_id;
+	EGLWritebackBuffer_t *pending;
 };
 
 static struct drm_s {
@@ -888,7 +889,7 @@ static int native_fd(void *native_ctx)
 }
 
 static struct gbm_bo *old_bo = NULL;
-static int native_flush(void *native_ctx, GLBuffer_t *buffer)
+static int native_flush(void *native_ctx)
 {
 	SEGLNative_ctx_t *ctx = native_ctx;
 	struct gbm_surface *surface = ctx->surface;
@@ -937,9 +938,14 @@ static int native_flush(void *native_ctx, GLBuffer_t *buffer)
 	if (drm->properties[SDRM_PROPID_CRTC_H] != (uint32_t)-1 &&
 		drmModeAtomicAddProperty(req, drm->plane_id, drm->properties[SDRM_PROPID_CRTC_H], drm->mode.vdisplay) < 0)
 		goto commit_error;
-	if (drm->writeback && buffer && buffer->private)
+	EGLWritebackBuffer_t *wbbuffer = NULL;
+	if (drm->writeback)
 	{
-		EGLWritebackBuffer_t *wbbuffer = buffer->private;
+		wbbuffer = drm->writeback->pending;
+		drm->writeback->pending = NULL;
+	}
+	if (wbbuffer)
+	{
 		if (wbbuffer->fence >= 0)
 		{
 			close(wbbuffer->fence);
@@ -1064,6 +1070,15 @@ static GL_Buffer_t *_egl_export_out(void *arg)
 	return NULL;
 }
 
+static int _egl_export_submit(void *arg, GLBuffer_t *buffer)
+{
+	EGLExportDRMWriteback_t *ctx = (EGLExportDRMWriteback_t *)arg;
+	ctx->pending = NULL;
+	if (buffer)
+		ctx->pending = buffer->private;
+	return 0;
+}
+
 static int _egl_export_setbuffer(void *arg, GLBuffer_t *buffer)
 {
 	EGLExportDRMWriteback_t *ctx = (EGLExportDRMWriteback_t *)arg;
@@ -1113,7 +1128,6 @@ static int _egl_export_setbuffer(void *arg, GLBuffer_t *buffer)
 	EGLWritebackBuffer_t *wbbuffer = calloc(1, sizeof(*wbbuffer));
 	wbbuffer->fb_id = fb_id;
 	wbbuffer->fence = -1;
-	/// native_flush finds the framebuffer of the buffer given by segl here
 	buffer->private = wbbuffer;
 
 	if (buffer->size && size != buffer->size)
@@ -1188,6 +1202,7 @@ EGLExport_t export_drmwriteback =
 	.out = _egl_export_out,
 	.fd = _egl_export_fd,
 	.setbuffer = _egl_export_setbuffer,
+	.submit = _egl_export_submit,
 	.releasebuffer = _egl_export_releasebuffer,
 	.flush = _egl_export_flush,
 	.destroy = _egl_export_destroy,
