@@ -117,6 +117,7 @@ typedef void (*segl_export_append_t)(EGLExport_t *export);
 
 typedef GLProgram_t *(*glprog_create_t)(EGLConfig_Program_t *config, uint32_t width, uint32_t height);
 typedef int (*glprog_setup_t)(GLProgram_t *program, GL_Buffer_t *out);
+typedef void (*glprog_setoutput_t)(GLProgram_t *program, GL_Buffer_t *out);
 typedef GL_Buffer_t *(*glbuffer_create_t)(GLProgram_t *program, const char *name, const char *src);
 typedef void (*glbuffer_attach_t)(GL_Buffer_t *glbuffer, EGLImageKHR image);
 typedef uint32_t (*glbuffer_framebuffer_t)(GL_Buffer_t *glbuffer);
@@ -136,6 +137,7 @@ struct EGLProg_ops_s
 	glprog_create_t create;
 	glprog_create_t create_controler;
 	glprog_setup_t setup;
+	glprog_setoutput_t setoutput;
 	struct {
 		glbuffer_create_t create;
 		glbuffer_attach_t attach;

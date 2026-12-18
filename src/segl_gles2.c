@@ -641,6 +641,13 @@ static int glprog_outtexture(GLProgram_t *program, GLenum textype)
 	return 0;
 }
 
+static void glprog_setoutput(GLProgram_t *program, GL_Buffer_t *out)
+{
+	while (program->next)
+		program = program->next;
+	program->out = out;
+}
+
 static int glprog_setup(GLProgram_t *program, GL_Buffer_t *out)
 {
 	if (program->next)
@@ -1552,6 +1559,7 @@ static EGLProg_ops_t _gles2_ops = {
 	.create = glprog_create,
 	.create_controler = glprog_create_controler,
 	.setup = glprog_setup,
+	.setoutput = glprog_setoutput,
 	.buffer = {
 		.create = gltexture_create,
 		.attach = gltexture_attach,

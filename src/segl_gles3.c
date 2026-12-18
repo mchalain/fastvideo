@@ -441,6 +441,13 @@ static GL_Buffer_t *glprog_outtexture(GLProgram_t *program, const char *name)
 }
 #endif
 
+static void glprog_setoutput(GLProgram_t *program, GL_Buffer_t *out)
+{
+	while (program->next)
+		program = program->next;
+	program->out = out;
+}
+
 static int glprog_setup(GLProgram_t *program, GL_Buffer_t *out)
 {
 #if GLES3_MULTIPROGRAMS
@@ -691,6 +698,7 @@ static EGLProg_ops_t gles3_ops = {
 	.name = "gles3",
 	.create = glprog_create,
 	.setup = glprog_setup,
+	.setoutput = glprog_setoutput,
 	.buffer = {
 		.create = gltexture_create,
 		.attach = gltexture_attach,
