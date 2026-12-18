@@ -18,5 +18,8 @@ SEGL_DRM_DISABLE_ATOMIC_COMMIT=n
 # This allows to pipe several egl plugins
 # but reduce the performances
 SEGL_FASTGPU=n
+# images rendered at the same time (option inflight=N),
+# the main loop waits the rendering with the fence file descriptor
+SEGL_INFLIGHT=n
 
 SPASSTHROUGH_ASYNCHRO=n

@@ -164,7 +164,9 @@ static void native_destroy(void *native_ctx)
 EGLNative_t eglnative_offscreen =
 {
 	.name = "offscreen",
+#ifdef SEGL_INFLIGHT
 	.inflight = -1,
+#endif
 	.create = native_create,
 	.display = native_display,
 	.attributes = native_attributes,

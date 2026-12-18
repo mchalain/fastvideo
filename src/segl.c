@@ -82,8 +82,10 @@ struct EGL_s
 	GLBuffer_t *fifoend;
 	int nfifos;
 	int fence;
+#ifdef SEGL_INFLIGHT
 	int depth;
 	int ninflight;
+#endif
 };
 
 #ifndef EGL_KHR_image
@@ -803,7 +805,7 @@ static int _egl_initfence(EGL_t *dev, GL_Buffer_t *out)
 		_eglClientWaitSyncKHR = (void *)eglGetProcAddress("eglClientWaitSyncKHR");
 		if (_eglCreateSyncKHR && _eglDestroySyncKHR && _eglClientWaitSyncKHR)
 		{
-#ifdef EGL_ANDROID_native_fence_sync
+#if defined(EGL_ANDROID_native_fence_sync) && defined(SEGL_INFLIGHT)
 			if (_egl_hasextension(dev->egldisplay, "EGL_ANDROID_native_fence_sync"))
 				_eglDupNativeFenceFDANDROID = (void *)eglGetProcAddress("eglDupNativeFenceFDANDROID");
 			if (_eglDupNativeFenceFDANDROID)
@@ -907,6 +909,7 @@ EXT_API int segl_start(EGL_t *dev)
 	_egl_makecurrent(dev);
 	dev->program_ops->setup(dev->programs, out);
 	dev->fence = _egl_initfence(dev, out);
+#ifdef SEGL_INFLIGHT
 	dev->depth = 1;
 	dev->ninflight = 0;
 	if (dev->fence && dev->config->inflight > 1)
@@ -919,6 +922,7 @@ EXT_API int segl_start(EGL_t *dev)
 		warn("segl: %s renders only 1 image at the same time without fence", dev->config->parent.name);
 	if (dev->depth > 1)
 		dbg("segl: %s renders up to %d images at the same time", dev->config->parent.name, dev->depth);
+#endif
 	return 0;
 }
 
@@ -930,12 +934,31 @@ EXT_API int segl_stop(EGL_t *dev)
 	return 0;
 };
 
+static void _egl_pushoutbuffer(EGL_t *dev, GLBuffer_t *out)
+{
+	if (out && _egl_pushbuffer(dev->dup, out->id) > 0)
+		out->state = ready;
+	else if (dev->dup)
+	{
+		if (out)
+		{
+#ifndef SEGL_INFLIGHT
+			_egl_destroyfence(dev, out);
+#endif
+			out->state = queued;
+		}
+		dbg("segl: %s frame dropped, no free buffer", dev->config->parent.name);
+	}
+}
+
 static int _egl_flushfifo(EGL_t *dev)
 {
 	GLBuffer_t *buffer = dev->fifo;
+#ifdef SEGL_INFLIGHT
 	for (; buffer != NULL && buffer->state != queued; buffer = buffer->next);
 	if (buffer == NULL || dev->ninflight >= dev->depth)
 		return 0;
+#endif
 #ifndef SEGL_FASTGPU
 	_egl_makecurrent(dev);
 #endif
@@ -944,6 +967,15 @@ static int _egl_flushfifo(EGL_t *dev)
 	if (dup)
 	{
 		out = _egl_firstqueuedbuffer(dup);
+#ifndef SEGL_INFLIGHT
+		/// with a fence, the image is only into the output buffer: no rendering without it
+		if (out == NULL && dev->fence)
+		{
+			buffer->state = ready;
+			dbg("segl: %s frame dropped, no free buffer", dev->config->parent.name);
+			return 0;
+		}
+#endif
 		if (out)
 			out->state = reserved;
 		buffer->out = out;
@@ -956,20 +988,42 @@ static int _egl_flushfifo(EGL_t *dev)
 		err("EGL swapbuffers error %m");
 	// errno is set to EAGAIN after eglSwapBuffers
 	errno = 0;
+#ifndef SEGL_INFLIGHT
+	/// the consumer waits the end of the rendering with the fence of the output buffer
+	if (out && dev->fence)
+		_egl_createfence(dev, out);
+#else
 	if (dev->fence)
 		_egl_createfence(dev, buffer);
+#endif
 	if (dev->native->flush(dev->native_ctx))
 		goto drop;
+#ifndef SEGL_INFLIGHT
+	buffer->state = ready;
+	_egl_pushoutbuffer(dev, out);
+	return 0;
+#else
 	buffer->state = rendering;
 	dev->ninflight++;
 	/// the next images of the fifo
 	return _egl_flushfifo(dev);
+#endif
 
 drop:
+#ifdef SEGL_INFLIGHT
 	_egl_destroyfence(dev, buffer);
+#endif
 	if (out)
+	{
+#ifndef SEGL_INFLIGHT
+		_egl_destroyfence(dev, out);
+#endif
 		out->state = queued;
+	}
 	buffer->out = NULL;
+#ifndef SEGL_INFLIGHT
+	buffer->state = dequeued;
+#endif
 	return -1;
 }
 
@@ -997,12 +1051,17 @@ EXT_API int segl_queue(EGL_t *dev, int id, void *mem, size_t bytesused, int flag
 	int ret = _egl_pushbuffer(dev, id);
 	if (ret < 0)
 		return -1;
+#ifndef SEGL_INFLIGHT
+	if (ret == 1)
+		return _egl_flushfifo(dev);
+#else
 	buffer->out = NULL;
 	if (_egl_flushfifo(dev) < 0)
 	{
 		err("segl: %s rendering error", dev->config->parent.name);
 		return -1;
 	}
+#endif
 	return 0;
 }
 
@@ -1011,6 +1070,11 @@ EXT_API int segl_dequeue(EGL_t *dev, void **mem, size_t *bytesused, int *flags)
 	errno = 0;
 	if (dev->type == device_input)
 	{
+#ifndef SEGL_INFLIGHT
+		/// blocks until the end of the rendering of the oldest buffer
+		if (dev->fifo && _egl_waitfence(dev, dev->fifo) < 0)
+			return -1;
+#endif
 		int id = _egl_popbuffer(dev);
 		if (id < 0)
 			return -1;
@@ -1026,6 +1090,8 @@ EXT_API int segl_dequeue(EGL_t *dev, void **mem, size_t *bytesused, int *flags)
 		buffer->state = dequeued;
 		return buffer->id;
 	}
+#ifndef SEGL_INFLIGHT
+#else
 	GLBuffer_t *buffer = dev->fifo;
 	if (buffer && buffer->state == queued && _egl_flushfifo(dev) < 0)
 		return -1;
@@ -1034,27 +1100,36 @@ EXT_API int segl_dequeue(EGL_t *dev, void **mem, size_t *bytesused, int *flags)
 		errno = EAGAIN;
 		return -1;
 	}
+#endif
+#ifndef SEGL_INFLIGHT
+	int id = _egl_popbuffer(dev);
+	if (id < 0)
+		return -1;
+	GLBuffer_t *buffer = &dev->buffers[id];
+	buffer->state = dequeued;
+	buffer->out = NULL;
+
+#endif
 #ifndef SEGL_FASTGPU
 	_egl_makecurrent(dev);
 #endif
+#ifdef SEGL_INFLIGHT
 	/// waits the end of the oldest image only, the next ones go on rendering
 	if (_egl_waitfence(dev, buffer) < 0)
 		return -1;
+#endif
 	dev->program_ops->stop(dev->programs, buffer->private);
 	if (dev->native->sync(dev->native_ctx) < 0)
 		return -1;
+#ifndef SEGL_INFLIGHT
+	if (dev->nfifos > 0 && _egl_flushfifo(dev))
+		return -1;
+#else
 	buffer->state = ready;
 	dev->ninflight--;
 	GLBuffer_t *out = buffer->out;
 	buffer->out = NULL;
-	if (out && _egl_pushbuffer(dev->dup, out->id) > 0)
-		out->state = ready;
-	else if (dev->dup)
-	{
-		if (out)
-			out->state = queued;
-		dbg("segl: %s frame dropped, no free buffer", dev->config->parent.name);
-	}
+	_egl_pushoutbuffer(dev, out);
 	int id = _egl_popbuffer(dev);
 	if (id < 0)
 		return -1;
@@ -1062,11 +1137,14 @@ EXT_API int segl_dequeue(EGL_t *dev, void **mem, size_t *bytesused, int *flags)
 	if (_egl_flushfifo(dev) < 0)
 		return -1;
 	errno = 0;
+#endif
 	return id;
 }
 
 EXT_API int segl_fd(EGL_t *dev, int writer)
 {
+#ifndef SEGL_INFLIGHT
+#else
 	if (dev->type != device_input && dev->fence == SEGL_FENCE_NATIVE && writer)
 	{
 		/// the end of the oldest rendering wakes up the main loop (readable fd)
@@ -1078,6 +1156,7 @@ EXT_API int segl_fd(EGL_t *dev, int writer)
 			return dev->fifo->syncfd;
 		return -1;
 	}
+#endif
 	if (writer && dev->nfifos == 0)
 		return 0;
 	if (writer)
@@ -1165,9 +1244,11 @@ DeviceConf_t * segl_createconfig(const char *name)
 	const char *nbuffers = sconfig_option(name, "nbuffers=");
 	if (nbuffers)
 		devconfig->nbuffers = strtol(nbuffers + 9, NULL, 10);
+#ifdef SEGL_INFLIGHT
 	const char *inflight = sconfig_option(name, "inflight=");
 	if (inflight)
 		devconfig->inflight = strtol(inflight + 9, NULL, 10);
+#endif
 	return (DeviceConf_t *)devconfig;
 }
 
@@ -1292,9 +1373,11 @@ int segl_loadjsonconfiguration(void *arg, void *entry)
 	json_t *nbuffers = json_object_get(jconfig, "nbuffers");
 	if (nbuffers && config->nbuffers == MAX_BUFFERS && json_is_integer(nbuffers))
 		config->nbuffers = json_integer_value(nbuffers);
+#ifdef SEGL_INFLIGHT
 	json_t *inflight = json_object_get(jconfig, "inflight");
 	if (inflight && config->inflight == 0 && json_is_integer(inflight))
 		config->inflight = json_integer_value(inflight);
+#endif
 
 	return 0;
 }
