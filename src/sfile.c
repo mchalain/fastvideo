@@ -6,8 +6,6 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/mman.h>
-#include <sys/ioctl.h>
-#include <linux/dma-buf.h>
 #include <errno.h>
 
 #ifdef HAVE_JANSSON
@@ -42,7 +40,7 @@ struct File_s
 	uint8_t	bpp;
 	uint8_t nbuffers;
 	FrameBuffer_t *buffers;
-	int lastbufferid;
+	FrameBuffer_t *fifo;
 	char header[128];
 	size_t headerlen;
 	Convert_t *convert;
@@ -361,7 +359,7 @@ EXT_API int sfile_fd(File_t *dev, int writer)
 
 EXT_API int sfile_start(File_t *dev)
 {
-	dev->lastbufferid = 0;
+	dev->fifo = NULL;
 	if (dev->type == device_input)
 	{
 		dbg("sfile: start buffers enqueuing");
@@ -382,13 +380,13 @@ EXT_API int sfile_stop(File_t *dev)
 
 EXT_API int sfile_dequeue(File_t *dev, void **mem, size_t *bytesused, int *flags)
 {
-	int ret = dev->lastbufferid;
-	FrameBuffer_t *buffer = &dev->buffers[dev->lastbufferid];
-	if (buffer->state != queued)
+	FrameBuffer_t *buffer = dev->fifo;
+	if (buffer == NULL || buffer->state != queued)
 	{
 		errno = EAGAIN;
 		return -1;
 	}
+	int ret = buffer - dev->buffers;
 	if (dev->type == device_input && dev->config->parent.fps)
 	{
 		useconds_t usec = -dev->config->parent.fps * 1000000;
@@ -411,20 +409,27 @@ EXT_API int sfile_dequeue(File_t *dev, void **mem, size_t *bytesused, int *flags
 		*mem = buffer->mem;
 	if (flags)
 		*flags = buffer->flags;
-	dev->lastbufferid++;
-	dev->lastbufferid %= dev->nbuffers;
+	dev->fifo = buffer->next;
+	buffer->next = NULL;
 	buffer->state = dequeued;
 	return ret;
 }
 
 EXT_API int sfile_queue(File_t *dev, int index, void *mem, size_t bytesused, int flags)
 {
-	if (index > dev->nbuffers)
+	if (index < 0 || index >= dev->nbuffers)
 	{
 		err("sfile: unkown %d buffer index to queue", index);
 		return -1;
 	}
 	FrameBuffer_t *buffer = &dev->buffers[index];
+	if (buffer->state == queued)
+	{
+		/// already into the fifo: queuing it again would loop the list
+		err("sfile: buffer %d already queued", index);
+		errno = EAGAIN;
+		return -1;
+	}
 	if (bytesused == 0)
 		bytesused = buffer->size;
 	if (bytesused > buffer->size)
@@ -433,12 +438,14 @@ EXT_API int sfile_queue(File_t *dev, int index, void *mem, size_t bytesused, int
 	}
 	if (dev->type == device_output)
 	{
+		void *mapped = MAP_FAILED;
 		if (buffer->dma_buf > 0)
 		{
-			struct dma_buf_sync sync = { 0 };
-			sync.flags = DMA_BUF_SYNC_READ | DMA_BUF_SYNC_START;
-			ioctl(buffer->dma_buf, DMA_BUF_IOCTL_SYNC, sync);
-			mem = mmap(NULL, buffer->size, PROT_READ, MAP_SHARED, buffer->dma_buf, 0 );
+			if (sdmabuf_sync(buffer->dma_buf, 1) < 0)
+				warn("sfile: dmabuf sync start error %m");
+			mapped = sdmabuf_map(buffer->dma_buf, buffer->size, 0);
+			if (mapped != MAP_FAILED)
+				mem = mapped;
 		}
 		if (mem == NULL)
 			mem = buffer->mem;
@@ -454,13 +461,10 @@ EXT_API int sfile_queue(File_t *dev, int index, void *mem, size_t bytesused, int
 			ret = dev->ops->send(dev->ctx, dev->header, dev->headerlen, Proto_More);
 		if (ret >= 0)
 			ret = dev->ops->send(dev->ctx, sendmem, sendlen, 0);
-		if (buffer->dma_buf > 0)
-		{
-			struct dma_buf_sync sync = { 0 };
-			munmap(mem, buffer->size);
-			sync.flags = DMA_BUF_SYNC_READ | DMA_BUF_SYNC_END;
-			ioctl(buffer->dma_buf, DMA_BUF_IOCTL_SYNC, sync);
-		}
+		if (mapped != MAP_FAILED)
+			sdmabuf_unmap(mapped, buffer->size);
+		if (buffer->dma_buf > 0 && sdmabuf_sync(buffer->dma_buf, 0) < 0)
+			warn("sfile: dmabuf sync end error %m");
 		if (ret < 0)
 		{
 			err("sfile: write to file \"%s\" error: %m", dev->path);
@@ -492,6 +496,15 @@ EXT_API int sfile_queue(File_t *dev, int index, void *mem, size_t bytesused, int
 	}
 	buffer->flags = flags;
 	buffer->state = queued;
+	buffer->next = NULL;
+	if (dev->fifo == NULL)
+		dev->fifo = buffer;
+	else
+	{
+		FrameBuffer_t *last = dev->fifo;
+		while (last->next) last = last->next;
+		last->next = buffer;
+	}
 	return 0;
 }
 
