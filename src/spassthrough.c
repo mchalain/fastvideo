@@ -94,7 +94,7 @@ DeviceConf_t * spassthrough_createconfig(const char *name)
 	return &config->parent;
 }
 
-static size_t _passthrough_copy(Passthrough_t *dev, FrameBuffer_t *src, FrameBuffer_t *dst, size_t bytesused)
+static ssize_t _passthrough_copy(Passthrough_t *dev, FrameBuffer_t *src, FrameBuffer_t *dst, size_t bytesused)
 {
 	size_t expected = bytesused;
 	if (!dev->copy)
@@ -662,6 +662,7 @@ static int _passthrough_publish(Passthrough_t *dev, FrameBuffer_t *buffer)
 		}
 	}
 	size_t partsize = buffer->bytesused / nsplits;
+	uint64_t n = 0;
 	for (int j = 0; j < nsplits; j++)
 	{
 		FrameBuffer_t *part = &dup->buffers[buffer->id * nsplits + j];
@@ -670,7 +671,13 @@ static int _passthrough_publish(Passthrough_t *dev, FrameBuffer_t *buffer)
 			FrameBuffer_t src = *buffer;
 			if (src.mem)
 				src.mem = (char *)buffer->mem + j * partsize;
-			part->bytesused = _passthrough_copy(dev, &src, part, partsize);
+			ssize_t ret = _passthrough_copy(dev, &src, part, partsize);
+			if (ret < 0)
+			{
+				err("spassthrough: copy of buffer %d part %d error", buffer->id, j);
+				continue;
+			}
+			part->bytesused = ret;
 		}
 		else
 		{
@@ -691,9 +698,10 @@ static int _passthrough_publish(Passthrough_t *dev, FrameBuffer_t *buffer)
 			while (last->next) last = last->next;
 			last->next = part;
 		}
+		n++;
 	}
-	uint64_t n = nsplits;
-	(void)write(dup->completion_fd, &n, sizeof(n));
+	if (n > 0)
+		(void)write(dup->completion_fd, &n, sizeof(n));
 	return 0;
 }
 
