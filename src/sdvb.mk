@@ -1,3 +1,5 @@
 lib-y+=fastsdvb
-sdvb_SOURCES+=sdvb.c
-sdvb_LIBS+=dl
+fastsdvb_SOURCES+=sdvb.c
+fastsdvb_LIBS+=dl
+fastsdvb_LIBS+=fastvideo
+fastsdvb_LIBRARY-$(HAVE_JANSSON)+=jansson
