@@ -541,8 +541,8 @@ static GLProgram_t *glprog_create(EGLConfig_Program_t *config, uint32_t width, u
 	if (config && config->next)
 	{
 		program->next = glprog_create(config->next, width, height);
-		if (program->next)
-			program->next->list = program->list;
+		for (GLProgram_t *it = program->next; it != NULL; it = it->next)
+			it->list = program->list;
 	}
 #if GLES2_ENABLE_DEBUGMESSAGES && defined(DEBUG)
 	/// disable traces about the copy from dma_buf linear to tiled memory of the GPU
@@ -1067,14 +1067,13 @@ GLProgram_Function_t *glprog_function_get(const char *name)
 static void _glprog_uniform_setarray(GLProgram_Uniform_t *uniform, json_t *jvalue, unsigned char nbentries, Uniform_Type_e type)
 {
 	if (!uniform->value && type == Uniform_FLOAT_e)
-	{
-		err("segl: %s memory allocation error", uniform->name);
 		uniform->value = calloc(nbentries, sizeof(GLfloat));
-	}
 	if (!uniform->value && type == Uniform_INT_e)
-	{
-		err("segl: %s memory allocation error", uniform->name);
 		uniform->value = calloc(nbentries, sizeof(GLint));
+	if (!uniform->value)
+	{
+		err("segl: %s memory allocation error %m", uniform->name);
+		return;
 	}
 	GLfloat *fvalues = uniform->value;
 	GLint *ivalues = uniform->value;
@@ -1160,18 +1159,21 @@ static int _glprog_uniform_setvalue(GLProgram_Uniform_t *uniform, GLProgram_t *p
 			}
 			if (!uniform->value)
 				uniform->value = gltexture_loadTGA(program, uniform->name, value);
-
-			ret = 0;
+			if (uniform->value)
+				ret = 0;
 		}
 		break;
 		}
 	}
 	if (!uniform->value)
 	{
-		err("segl: %s memory allocation error", uniform->name);
 		int size = _glprog_uniform_size(uniform);
 		if (size > 0)
+		{
 			uniform->value = malloc(size);
+			if (!uniform->value)
+				err("segl: %s memory allocation error %m", uniform->name);
+		}
 	}
 	if (!uniform->value)
 		return ret;
