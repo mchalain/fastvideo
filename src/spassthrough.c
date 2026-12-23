@@ -65,7 +65,7 @@ struct Passthrough_s
 	int completion_fd;
 };
 
-static int (*g_passthrough_setflags)(Passthrough_t *, FrameBuffer_t *, int) = _passthrough_setflags;
+int (*g_passthrough_setflags)(Passthrough_t *, FrameBuffer_t *, int) = _passthrough_setflags;
 
 static FastVideoList_t *g_Converts = NULL;
 void spassthrough_convert_append(Convert_t *convert)
@@ -647,6 +647,13 @@ EXT_API int spassthrough_queue_input(Passthrough_t *dev, int index, void *mem, s
 static int _passthrough_setflags(Passthrough_t *dev, FrameBuffer_t *buffer, int j)
 {
 	return buffer->flags;
+}
+
+int spassthrough_nsplits(Passthrough_t *dev)
+{
+	if (dev->dup)
+		return dev->dup->nsplits;
+	return dev->nsplits;
 }
 
 static int _passthrough_publish(Passthrough_t *dev, FrameBuffer_t *buffer)

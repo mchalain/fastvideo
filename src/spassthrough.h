@@ -67,5 +67,8 @@ Convert_t *spassthrough_convert_next(Convert_t *convert);
 
 extern Convert_t sconvert_passthrough;
 
+extern int (*g_passthrough_setflags)(Passthrough_t *, FrameBuffer_t *, int);
+int spassthrough_nsplits(Passthrough_t *dev);
+
 extern FastVideoDevice_ops_t spassthrough_ops;
 #endif
