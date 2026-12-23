@@ -22,6 +22,14 @@ static const char spassthrough[] = "spassthrough";
 static int spassthrough_loadjsonsettings(Passthrough_t *dev, void *entry);
 static int _passthrough_setflags(Passthrough_t *dev, FrameBuffer_t *buffer, int split);
 
+#define BUFFER_MAPPED 0x01
+#define BUFFER_ALLOCATED 0x02
+typedef struct Passthrought_Buffer_s Passthrought_Buffer_t;
+struct Passthrought_Buffer_s
+{
+	int mode;
+};
+
 #define MODE_SHOOT 0x01
 #define MODE_SHOOTING 0x10
 #define MODE_TEE 0x02
@@ -265,27 +273,19 @@ static int _passthrough_createbuffers(Passthrough_t *dev, int nmems, void **mems
 	}
 	for (int i = 0; i < dev->nbuffers; i++)
 	{
+		Passthrought_Buffer_t *pbuf = calloc(1, sizeof(*pbuf));
 		if (copy)
 		{
 			void *dmamem = SDMABUF_FAILED;
 			if (dmabufs &&
-				(tdmabufs[i] = sdmabuf_create(spassthrough, dev->size)) > 0 &&
-				(dmamem = sdmabuf_map(tdmabufs[i], dev->size, 1)) == SDMABUF_FAILED)
-			{
-				sdmabuf_destroy(tdmabufs[i]);
-				tdmabufs[i] = -1;
-			}
-			if (dmamem != SDMABUF_FAILED)
+				(tdmabufs[i] = sdmabuf_create(spassthrough, dev->size)) > 0)
 			{
 				dmabufs = tdmabufs;
-				if (!tmems)
-					tmems = calloc(dev->nbuffers, sizeof(*tmems));
-				tmems[i] = dmamem;
-				mems = tmems;
 			}
 			else if (mems && (tmems[i] = malloc(dev->size)) != NULL)
 			{
 				mems = tmems;
+				pbuf->mode |= BUFFER_ALLOCATED;
 			}
 			else
 			{
@@ -306,15 +306,32 @@ static int _passthrough_createbuffers(Passthrough_t *dev, int nmems, void **mems
 			/// for a copy we use the new buffers
 			nsplits = 1;
 		}
-		if (dmabufs)
-			dev->buffers[i].dma_buf = dmabufs[i / nsplits];
-		if (mems)
-			dev->buffers[i].mem = mems[i / nsplits];
 		dev->buffers[i].id = i;
 		dev->buffers[i].size = dev->size;
 		dev->buffers[i].map_offset = (i % nsplits) * dev->size;
 		if (offsets)
 			dev->buffers[i].map_offset += offsets[i / nsplits];
+
+		if (dmabufs)
+		{
+			dev->buffers[i].dma_buf = dmabufs[i / nsplits];
+			dev->buffers[i].mem = sdmabuf_map(dev->buffers[i].dma_buf, dev->buffers[i].size, copy);
+			if (dev->buffers[i].mem != SDMABUF_FAILED && pbuf)
+			{
+				pbuf->mode |= BUFFER_MAPPED;
+			}
+			else
+			{
+				if (copy)
+					sdmabuf_destroy(dev->buffers[i].dma_buf);
+				err("spassthrough: impossible to map the input buffer %m");
+				return -1;
+			}
+		}
+		else if (mems)
+			dev->buffers[i].mem = mems[i / nsplits];
+		dev->buffers[i].private = pbuf;
+
 		/// spassthrough doesn't manage multiplanar buffer
 		if (dev->config->parent.stride)
 			dev->buffers[i].strides[0] = dev->config->parent.stride;
@@ -345,15 +362,28 @@ static int _passthrough_createbuffers(Passthrough_t *dev, int nmems, void **mems
 	return ret;
 }
 
+static void _passthrough_releasebuffer(Passthrough_t *dev, int i)
+{
+	FrameBuffer_t *buffer = &dev->buffers[i];
+	Passthrought_Buffer_t *pbuf = buffer->private;
+	if (!pbuf)
+		return;
+	if (pbuf->mode & BUFFER_MAPPED)
+		sdmabuf_unmap(buffer->mem, buffer->size);
+	if (pbuf->mode & BUFFER_ALLOCATED)
+		  free(buffer->mem);
+	sdmabuf_destroy(buffer->dma_buf);
+	buffer->mem = NULL;
+}
+
+
 static void _passthrough_freebuffers(Passthrough_t *dev)
 {
 	if (!dev->buffers)
 		return;
 	for (int i = 0; i < dev->nbuffers; i++)
 	{
-		if (dev->buffers[i].dma_buf && dev->buffers[i].mem &&
-			dev->buffers[i].mem != SDMABUF_FAILED)
-			sdmabuf_unmap(dev->buffers[i].mem, dev->buffers[i].size);
+		_passthrough_releasebuffer(dev, i);
 	}
 	free(dev->buffers);
 	dev->buffers = NULL;
@@ -380,8 +410,13 @@ EXT_API int spassthrough_requestbuffer(Passthrough_t *dev, enum buf_type_e t, ..
 			size_t size = va_arg(ap, size_t);
 			off_t *offsets = va_arg(ap, off_t *);
 			ret = 0;
-			if (dev->buffers == NULL)
-				_passthrough_createbuffers(dev, ntargets, targets, NULL, offsets, size, 0);
+			if (dev->buffers == NULL &&
+				_passthrough_createbuffers(dev, ntargets, targets, NULL, offsets, size, 0))
+			{
+				ret = -1;
+				_passthrough_freebuffers(dev);
+				break;
+			}
 			size *= dev->resize.numerator;
 			size /= dev->resize.denominator;
 			if (dev->dup &&
@@ -431,22 +466,12 @@ EXT_API int spassthrough_requestbuffer(Passthrough_t *dev, enum buf_type_e t, ..
 			size_t size = va_arg(ap, size_t);
 			off_t *offsets = va_arg(ap, off_t *);
 			ret = 0;
-			if (dev->buffers == NULL)
-				_passthrough_createbuffers(dev, ntargets, NULL, targets, offsets, size, 0);
-			for (int i = 0; i < ntargets; i++)
+			if (dev->buffers == NULL &&
+				_passthrough_createbuffers(dev, ntargets, NULL, targets, offsets, size, 0))
 			{
-				dev->buffers[i].mem = sdmabuf_map(dev->buffers[i].dma_buf, size, 0); /// the write argument should be 0
-				if (dev->buffers[i].mem == SDMABUF_FAILED)
-				{
-					err("spassthrough: impossible to map the input buffer");
-					_passthrough_freebuffers(dev);
-					ret = -1;
-					break;
-				}
-			}
-			if (ret < 0)
-			{
+				err("spassthrough: impossible to map the input buffer");
 				_passthrough_freebuffers(dev);
+				ret = -1;
 				break;
 			}
 			/// prepare buffers for output stream.
@@ -695,7 +720,7 @@ static int _passthrough_publish(Passthrough_t *dev, FrameBuffer_t *buffer)
 		else
 		{
 			if (buffer->mem)
-				part->mem = buffer->mem;
+				part->mem = buffer->mem + j * partsize;
 			part->dma_buf = buffer->dma_buf;
 			part->bytesused = partsize;
 		}
@@ -847,36 +872,17 @@ EXT_API int spassthrough_queue(Passthrough_t *dev, int index, void *mem, size_t 
 	return spassthrough_queue_output(dev,index, mem, bytesused, flags);
 }
 
-static void _passthrough_freedmabuf(Passthrough_t *dev)
-{
-	if (dev->dup && dev->dup->buffers)
-	{
-		for (int i = 0; i < dev->dup->nbuffers; i++)
-		{
-			sdmabuf_destroy(dev->dup->buffers[i].dma_buf);
-		}
-	}
-}
-
 EXT_API void spassthrough_destroy(Passthrough_t *dev)
 {
-	close(dev->completion_fd);
+	if (dev->completion_fd >= 0)
+		close(dev->completion_fd);
 	if (dev->type == device_input && dev->branch.dev)
 	{
 		dev->branch.ops->destroy(dev->branch.dev);
 	}
-	for (int i = 0; i < dev->nbuffers; i++)
-	{
-		if (dev->buffers[i].mem)
-			sdmabuf_unmap(dev->buffers[i].mem, dev->buffers[i].size);
-	}
-	free(dev->buffers);
+	_passthrough_freebuffers(dev);
 	if (dev->config)
 	{
-		if (dev->config->mode & MODE_COPY)
-		{
-			_passthrough_freedmabuf(dev);
-		}
 		if (dev->config->convert && dev->convert_ctx)
 			dev->config->convert->ops.destroy(dev->convert_ctx);
 		if (dev->config->libraryhdl)
@@ -957,10 +963,6 @@ static int spassthrough_loadjsonsettings(Passthrough_t *dev, void *entry)
 	}
 	else
 		_passthrough_loadstate(dev, jconfig);
-	if (!(dev->state & MODE_COPY))
-	{
-		_passthrough_freedmabuf(dev);
-	}
 
 	return 0;
 }
