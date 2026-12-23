@@ -1188,6 +1188,8 @@ EXT_API int segl_fd(EGL_t *dev, int writer)
 #endif
 	if (writer && dev->nfifos == 0)
 		return 0;
+	if (writer == 2 && dev->type != device_input)
+		return dev->native->fd(dev->native_ctx);
 	if (writer)
 		return -1;
 	if (dev->type == device_input)
