@@ -83,7 +83,8 @@ static int _dmabuf_open()
 		return _dma_heap;
 	static const char *devices[] = {
 		"/dev/dma_heap/linux,cma",
-		"/dev/dma_heap/reserved"
+		"/dev/dma_heap/reserved",
+		"/dev/dma_heap/system",
 	};
 
 	for(int i = 0; i < (sizeof(devices)/sizeof(*devices)); i++)
