@@ -23,6 +23,8 @@
 #define SERVER_RUNNING 0x1000
 #define DATA_STARTED 0x0001
 
+static const char _smpegtsdir[] = "/tmp/fastvideo.smpegts";
+
 #define MPEG_TS_LENGTH 188
 /// sizeof(dev->pes_header) returns 20 instead of 19 (alignment error), so
 /// this is sent (and reserved) as a literal length instead
@@ -282,6 +284,7 @@ struct Dev_s
 {
 	device_type_e type;
 	MPEG_TSConf_t *config;
+	Proto_Config_t *controls;
 	const Proto_t *proto;
 	void *protoctx;
 	uint32_t frames;
@@ -1023,11 +1026,23 @@ EXT_API Dev_t *mpegts_create(const char *devicename, device_type_e type, MPEG_TS
 	const Proto_t *proto = &proto_udp;
 	if (config && config->proto)
 		proto = config->proto;
-	void *protoctx = proto->create(&config->protoconf, &config->parent.definition);
-	if (protoctx == NULL)
-		return NULL;
 
 	Dev_t *dev = calloc(1, sizeof(*dev));
+
+	char entryname[256] = {0};
+	size_t length = strcspn(config->parent.name, ":");
+	if (length >= sizeof(entryname))
+		length = sizeof(entryname) - 1;
+	strncpy(entryname, config->parent.name, length);
+	dev->controls = fastcontrols_create(_smpegtsdir, entryname, sizeof(*dev->controls));
+	memcpy(dev->controls, &config->protoconf, sizeof(*dev->controls));
+	void *protoctx = proto->create(dev->controls, &config->parent.definition);
+	if (protoctx == NULL)
+	{
+		free(dev);
+		return NULL;
+	}
+
 	dev->type = type;
 	dev->config = config;
 	dev->proto = proto;
