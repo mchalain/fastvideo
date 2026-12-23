@@ -287,13 +287,31 @@ EXT_API int sfile_requestbuffer(File_t *dev, enum buf_type_e t, ...)
 			off_t *offsets = va_arg(ap, off_t *);
 			FrameBuffer_t *buffers = NULL;
 			buffers = calloc(ntargets, sizeof(FrameBuffer_t));
-			for (int i = 0; i < ntargets; i++)
+			int nmapped = 0;
+			for (int i = 0; i < ntargets; i++, nmapped++)
 			{
 				buffers[i].dma_buf = targets[i];
 				buffers[i].map_offset = offsets ? offsets[i] : 0;
 				buffers[i].size = size;
+				void *mapped = sdmabuf_map(targets[i], buffers[i].map_offset + size,
+					dev->type == device_input);
+				if (mapped == SDMABUF_FAILED)
+				{
+					err("sfile: impossible to map the buffer %d %m", i);
+					ret = -1;
+					break;
+				}
+				buffers[i].mem = (char *)mapped + buffers[i].map_offset;
 				if (i < (ntargets - 1))
 					buffers[i].next = &buffers[i + 1];
+			}
+			if (ret < 0)
+			{
+				for (int i = 0; i < nmapped; i++)
+					sdmabuf_unmap((char *)buffers[i].mem - buffers[i].map_offset,
+						buffers[i].map_offset + buffers[i].size);
+				free(buffers);
+				break;
 			}
 			dev->buffers = buffers;
 			dev->nbuffers = ntargets;
@@ -452,14 +470,11 @@ EXT_API int sfile_queue(File_t *dev, int index, void *mem, size_t bytesused, int
 	}
 	if (dev->type == device_output)
 	{
-		void *mapped = SDMABUF_FAILED;
 		if (buffer->dma_buf > 0)
 		{
 			if (sdmabuf_sync(buffer->dma_buf, 1) < 0)
 				warn("sfile: dmabuf sync start error %m");
-			mapped = sdmabuf_map(buffer->dma_buf, buffer->map_offset + buffer->size, 0);
-			if (mapped != SDMABUF_FAILED)
-				mem = (char *)mapped + buffer->map_offset;
+			mem = buffer->mem;
 		}
 		if (mem == NULL)
 			mem = buffer->mem;
@@ -475,8 +490,6 @@ EXT_API int sfile_queue(File_t *dev, int index, void *mem, size_t bytesused, int
 			ret = dev->ops->send(dev->ctx, dev->header, dev->headerlen, Proto_More);
 		if (ret >= 0)
 			ret = dev->ops->send(dev->ctx, sendmem, sendlen, 0);
-		if (mapped != SDMABUF_FAILED)
-			sdmabuf_unmap(mapped, buffer->map_offset + buffer->size);
 		if (buffer->dma_buf > 0 && sdmabuf_sync(buffer->dma_buf, 0) < 0)
 			warn("sfile: dmabuf sync end error %m");
 		if (ret < 0)
@@ -488,7 +501,8 @@ EXT_API int sfile_queue(File_t *dev, int index, void *mem, size_t bytesused, int
 	}
 	else if (dev->type == device_input)
 	{
-		void *readmem = dev->convert ? dev->outmem : buffer->mem + buffer->map_offset;
+		void *mem = buffer->mem;
+		void *readmem = dev->convert ? dev->outmem : mem;
 		size_t readsize = dev->convert ? dev->outsize : bytesused;
 		if (buffer->dma_buf > 0)
 		{
@@ -497,7 +511,7 @@ EXT_API int sfile_queue(File_t *dev, int index, void *mem, size_t bytesused, int
 		ssize_t ret = dev->ops->recv(dev->ctx, readmem, readsize, 0);
 		if (ret > 0 && dev->convert)
 		{
-			ret = dev->convert->ops.convert(dev->convert_ctx, dev->outmem, buffer->mem + buffer->map_offset, ret, ret);
+			ret = dev->convert->ops.convert(dev->convert_ctx, dev->outmem, mem, ret, ret);
 		}
 		if (buffer->dma_buf > 0)
 			sdmabuf_sync(buffer->dma_buf, 0);
@@ -529,6 +543,11 @@ EXT_API void sfile_destroy(File_t *dev)
 		dev->convert->ops.destroy(dev->convert_ctx);
 	if (dev->outmem)
 		free(dev->outmem);
+	for (int i = 0; i < dev->nbuffers; i++)
+		if (dev->buffers[i].dma_buf > 0 && dev->buffers[i].mem &&
+			dev->buffers[i].mem != SDMABUF_FAILED)
+			sdmabuf_unmap((char *)dev->buffers[i].mem - dev->buffers[i].map_offset,
+				dev->buffers[i].map_offset + dev->buffers[i].size);
 	if (dev->nbuffers > 0)
 		free(dev->buffers);
 	sconfig_finalproto(&dev->config->protoconf);
