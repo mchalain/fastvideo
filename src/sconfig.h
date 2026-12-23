@@ -103,6 +103,7 @@ struct Proto_Config_s
 
 const char *sconfig_option(const char *opts, const char *key);
 char *sconfig_dupoption(const char *opt);
+int sconfig_intoption(const char *opt);
 
 #ifdef HAVE_JANSSON
 typedef struct FastVideoDevice_ops_s FastVideoDevice_ops_t;

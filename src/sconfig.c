@@ -215,7 +215,7 @@ int sconfig_loaddefinition(DeviceConf_t *config, json_t *definition)
 	if (stride && !config->stride && json_is_integer(stride))
 		config->stride = json_integer_value(stride);
 	if (fps && json_is_object(fps))
-		fps = json_object_get(fourcc, "fps");
+		fps = json_object_get(fps, "value");
 	if (fps && config->fps == -1 && json_is_integer(fps))
 		config->fps = json_integer_value(fps);
 	if (fourcc && json_is_object(fourcc))
@@ -250,6 +250,14 @@ char *sconfig_dupoption(const char *opt)
 	if (end)
 		*end = '\0';
 	return out_opt;
+}
+
+int sconfig_intoption(const char *opt)
+{
+	const char *start = strchr(opt, '=');
+	if (!start)
+		return 0;
+	return strtol(start + 1, NULL, 10);
 }
 
 int sconfig_mergedefinition(DeviceConf_t *dest, DeviceConf_t *src)
