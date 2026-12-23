@@ -362,6 +362,9 @@ EXT_API int sfile_fd(File_t *dev, int writer)
 EXT_API int sfile_start(File_t *dev)
 {
 	dev->fifo = NULL;
+	int ret = dev->ops->connect(dev->ctx);
+	if (ret < 0)
+		return ret;
 	if (dev->type == device_input)
 	{
 		dbg("sfile: start buffers enqueuing");
@@ -371,7 +374,7 @@ EXT_API int sfile_start(File_t *dev)
 				return -1;
 		}
 	}
-	return dev->ops->connect(dev->ctx);
+	return 0;
 }
 
 EXT_API int sfile_stop(File_t *dev)
