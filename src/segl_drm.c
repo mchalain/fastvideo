@@ -5,6 +5,7 @@
 #include <errno.h>
 #include <inttypes.h>
 #include <poll.h>
+#include <pthread.h>
 #include <sys/eventfd.h>
 
 #include <GLES2/gl2.h>
@@ -83,17 +84,29 @@ struct EGLExportDRMWriteback_s
 	EGLWritebackBuffer_t *waiting;
 	EGLWritebackBuffer_t *waitingend;
 	int eventfd;
+#ifdef SEGL_DRM_THREADED
+	pthread_t thread;
+	pthread_mutex_t mutex;
+	pthread_cond_t cond;
+	int run;
+#endif
 };
 
 static int _egl_writeback_busy(EGLExportDRMWriteback_t *ctx, EGLWritebackBuffer_t *wbbuffer)
 {
 	int busy = 0;
+#ifdef SEGL_DRM_THREADED
+	pthread_mutex_lock(&ctx->mutex);
 	busy = (wbbuffer->state == SEGL_WB_WAITING);
+	pthread_mutex_unlock(&ctx->mutex);
+#endif
 	return busy;
 }
 
 static void _egl_writeback_wait(EGLExportDRMWriteback_t *ctx, EGLWritebackBuffer_t *wbbuffer)
 {
+#ifdef SEGL_DRM_THREADED
+	pthread_mutex_lock(&ctx->mutex);
 	/// the buffer was never dequeued (dropped): its count is not useful anymore
 	if (wbbuffer->state == SEGL_WB_DONE)
 	{
@@ -108,6 +121,9 @@ static void _egl_writeback_wait(EGLExportDRMWriteback_t *ctx, EGLWritebackBuffer
 	else
 		ctx->waiting = wbbuffer;
 	ctx->waitingend = wbbuffer;
+	pthread_cond_signal(&ctx->cond);
+	pthread_mutex_unlock(&ctx->mutex);
+#endif
 }
 
 static struct drm_s {
@@ -533,6 +549,7 @@ static void page_flip_handler(int fd, unsigned int frame,
 		  unsigned int sec, unsigned int usec, void *data)
 {
 	struct drm_s *drm = (struct drm_s *)data;
+#ifndef SEGL_DRM_THREADED
 	if (drm->writeback && drm->writeback->waiting)
 	{
 		EGLWritebackBuffer_t *wbbuffer = drm->writeback->waiting;
@@ -546,6 +563,7 @@ static void page_flip_handler(int fd, unsigned int frame,
 		if (write(drm->writeback->eventfd, &value, sizeof(value)) < 0)
 			err("segl: drm writeback eventfd error %m");
 	}
+#endif
 	drm->waiting_for_flip = 0;
 }
 
@@ -1128,6 +1146,46 @@ static uint32_t _egl_writeback_format(int fd, uint32_t connector_id, uint32_t re
 	return found;
 }
 
+#ifdef SEGL_DRM_THREADED
+static void *_egl_writeback_thread(void *arg)
+{
+	EGLExportDRMWriteback_t *ctx = (EGLExportDRMWriteback_t *)arg;
+	pthread_mutex_lock(&ctx->mutex);
+	while (ctx->run)
+	{
+		EGLWritebackBuffer_t *wbbuffer = ctx->waiting;
+		if (wbbuffer == NULL)
+		{
+			pthread_cond_wait(&ctx->cond, &ctx->mutex);
+			continue;
+		}
+		ctx->waiting = wbbuffer->next;
+		if (ctx->waiting == NULL)
+			ctx->waitingend = NULL;
+		wbbuffer->next = NULL;
+		int fence = wbbuffer->fence;
+		pthread_mutex_unlock(&ctx->mutex);
+
+		struct pollfd pfd = {.fd = fence, .events = POLLIN};
+		int ret = poll(&pfd, 1, 1000);
+		if (ret == 0)
+			warn("segl: drm writeback fence timeout");
+		else if (ret < 0)
+			err("segl: drm writeback fence error %m");
+
+		pthread_mutex_lock(&ctx->mutex);
+		close(fence);
+		wbbuffer->fence = -1;
+		wbbuffer->state = SEGL_WB_DONE;
+		uint64_t value = 1;
+		if (write(ctx->eventfd, &value, sizeof(value)) < 0)
+			err("segl: drm writeback eventfd error %m");
+	}
+	pthread_mutex_unlock(&ctx->mutex);
+	return NULL;
+}
+#endif
+
 static void *_egl_export_create(EGL_t *dev, EGLDisplay eglDisplay, EGLContext eglContext)
 {
 	drmModeRes *resources;
@@ -1185,14 +1243,21 @@ static void *_egl_export_create(EGL_t *dev, EGLDisplay eglDisplay, EGLContext eg
 	drmModeObjectSetProperty(ctx->fd, ctx->connector_id, DRM_MODE_OBJECT_CONNECTOR,
 			drm.properties[SDRM_PROPID_CRTC_ID], drm.crtc_id);
 	drmModeFreeResources(resources);
+#ifdef SEGL_DRM_THREADED
 	ctx->eventfd = eventfd(0, EFD_NONBLOCK | EFD_SEMAPHORE | EFD_CLOEXEC);
-	if (ctx->eventfd < 0)
+	pthread_mutex_init(&ctx->mutex, NULL);
+	pthread_cond_init(&ctx->cond, NULL);
+	ctx->run = 1;
+	if (ctx->eventfd < 0 || pthread_create(&ctx->thread, NULL, _egl_writeback_thread, ctx))
 	{
-		err("segl: drm writeback eventfd error %m");
+		err("segl: drm writeback thread error %m");
+		if (ctx->eventfd >= 0)
+			close(ctx->eventfd);
 		close(ctx->fd);
 		free(ctx);
 		return NULL;
 	}
+#endif
 	drm.writeback = ctx;
 	return ctx;
 }
@@ -1289,6 +1354,7 @@ static int _egl_export_flush(void *arg, GLBuffer_t *buffer)
 {
 	EGLExportDRMWriteback_t *ctx = (EGLExportDRMWriteback_t *)arg;
 	EGLWritebackBuffer_t *wbbuffer = buffer->private;
+#ifndef SEGL_DRM_THREADED
 	if (wbbuffer == NULL || wbbuffer->fence < 0)
 		return 0;
 	int ret = 1;
@@ -1301,6 +1367,23 @@ static int _egl_export_flush(void *arg, GLBuffer_t *buffer)
 	close(wbbuffer->fence);
 	wbbuffer->fence = -1;
 	return (ret > 0)? 0 : -1;
+#else
+	if (wbbuffer == NULL)
+		return 0;
+	int ret = 0;
+	pthread_mutex_lock(&ctx->mutex);
+	if (wbbuffer->state == SEGL_WB_WAITING)
+		ret = 1;
+	else if (wbbuffer->state == SEGL_WB_DONE)
+	{
+		uint64_t value;
+		if (read(ctx->eventfd, &value, sizeof(value)) < 0)
+			dbg("segl: drm writeback eventfd empty");
+		wbbuffer->state = SEGL_WB_IDLE;
+	}
+	pthread_mutex_unlock(&ctx->mutex);
+	return ret;
+#endif
 }
 
 static int _egl_export_releasebuffer(void *arg, GLBuffer_t *buffer)
@@ -1309,10 +1392,16 @@ static int _egl_export_releasebuffer(void *arg, GLBuffer_t *buffer)
 	EGLWritebackBuffer_t *wbbuffer = buffer->private;
 	if (wbbuffer == NULL)
 		return 0;
+#ifdef SEGL_DRM_THREADED
+	pthread_mutex_lock(&ctx->mutex);
+#endif
 	/// the thread closes the fence of a waiting buffer
 	if (wbbuffer->state != SEGL_WB_WAITING && wbbuffer->fence >= 0)
 		close(wbbuffer->fence);
 	wbbuffer->fence = -1;
+#ifdef SEGL_DRM_THREADED
+	pthread_mutex_unlock(&ctx->mutex);
+#endif
 	drmModeRmFB(ctx->fd, wbbuffer->fb_id);
 	if (buffer->dma_fd > 0)
 		close(buffer->dma_fd);
@@ -1324,9 +1413,15 @@ static int _egl_export_releasebuffer(void *arg, GLBuffer_t *buffer)
 
 static int _egl_export_fd(void *arg)
 {
+#ifdef SEGL_DRM_THREADED
 	/// the writeback thread counts the written buffers
 	EGLExportDRMWriteback_t *ctx = (EGLExportDRMWriteback_t *)arg;
 	return ctx->eventfd;
+#else
+	/// the fence could be given to select, but it was too slow:
+	/// the export flush waits it instead
+	return -1;
+#endif
 }
 
 static void _egl_export_destroy(void *arg)
@@ -1334,7 +1429,16 @@ static void _egl_export_destroy(void *arg)
 	EGLExportDRMWriteback_t *ctx = (EGLExportDRMWriteback_t *)arg;
 	if (drm.writeback == ctx)
 		drm.writeback = NULL;
+#ifdef SEGL_DRM_THREADED
+	pthread_mutex_lock(&ctx->mutex);
+	ctx->run = 0;
+	pthread_cond_signal(&ctx->cond);
+	pthread_mutex_unlock(&ctx->mutex);
+	pthread_join(ctx->thread, NULL);
+	pthread_mutex_destroy(&ctx->mutex);
+	pthread_cond_destroy(&ctx->cond);
 	close(ctx->eventfd);
+#endif
 	if (ctx->fd >= 0)
 		close(ctx->fd);
 	free(ctx);
