@@ -1011,7 +1011,8 @@ static int _egl_flushfifo(EGL_t *dev)
 	if (dev->fence)
 		_egl_createfence(dev, buffer);
 #endif
-	if (dev->native->flush(dev->native_ctx))
+	int ret = dev->native->flush(dev->native_ctx);
+	if (ret)
 		goto drop;
 #ifndef SEGL_INFLIGHT
 	buffer->state = ready;
@@ -1082,20 +1083,29 @@ EXT_API int segl_queue(EGL_t *dev, int id, void *mem, size_t bytesused, int flag
 
 EXT_API int segl_dequeue(EGL_t *dev, void **mem, size_t *bytesused, int *flags)
 {
+	int ret = 0;
 	errno = 0;
 	if (dev->type == device_input)
 	{
 #ifndef SEGL_INFLIGHT
 		/// the end of the rendering of the oldest buffer,
 		/// blocking without SEGL_FENCEFD, with the fence fd otherwise
-		if (dev->fifo && _egl_waitfence(dev, dev->fifo) < 0)
+		ret = (dev->fifo)? _egl_waitfence(dev, dev->fifo) : 0;
+		if (ret < 0)
 			return -1;
 #endif
+		/// the export may write the buffer after the rendering (drm writeback):
+		/// its flush returns 1 until the buffer is written, without blocking
+		if (dev->fifo && dev->fifo->state == ready &&
+			dev->export->flush(dev->export_ctx, dev->fifo) > 0)
+		{
+			errno = EAGAIN;
+			return -1;
+		}
 		int id = _egl_popbuffer(dev);
 		if (id < 0)
 			return -1;
 		GLBuffer_t *buffer = &dev->buffers[id];
-		dev->export->flush(dev->export_ctx, buffer);
 		if (mem)
 			*mem = buffer->memory;
 
@@ -1125,6 +1135,9 @@ EXT_API int segl_dequeue(EGL_t *dev, void **mem, size_t *bytesused, int *flags)
 	}
 #endif
 #ifndef SEGL_INFLIGHT
+	ret = dev->native->sync(dev->native_ctx);
+	if (ret < 0)
+		return -1;
 	int id = _egl_popbuffer(dev);
 	if (id < 0)
 		return -1;
@@ -1142,8 +1155,11 @@ EXT_API int segl_dequeue(EGL_t *dev, void **mem, size_t *bytesused, int *flags)
 		return -1;
 #endif
 	dev->program_ops->stop(dev->programs, buffer->private);
-	if (dev->native->sync(dev->native_ctx) < 0)
+#ifdef SEGL_INFLIGHT
+	ret = dev->native->sync(dev->native_ctx);
+	if (ret < 0)
 		return -1;
+#endif
 #ifndef SEGL_INFLIGHT
 	if (dev->nfifos > 0 && _egl_flushfifo(dev))
 		return -1;
