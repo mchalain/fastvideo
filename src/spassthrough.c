@@ -91,6 +91,12 @@ DeviceConf_t * spassthrough_createconfig(const char *name)
 #ifdef HAVE_JANSSON
 	config->parent.ops.loadconfiguration = spassthrough_loadjsonconfiguration;
 #endif
+	if (sconfig_option(name, "copy"))
+		config->mode |= MODE_COPY;
+	if (sconfig_option(name, "dryrun"))
+		config->mode |= MODE_DRYRUN;
+	if (sconfig_option(name, "shoot"))
+		config->mode |= MODE_DRYRUN | MODE_SHOOT;
 	return &config->parent;
 }
 
@@ -983,7 +989,7 @@ EXT_API int spassthrough_loadjsonconfiguration(void *arg, void *entry)
 
 	const char *convert = NULL;
 	json_t *jcopy = json_object_get(jconfig, "copy");
-	if (jcopy && json_is_true(jcopy))
+	if ((jcopy && json_is_true(jcopy)) || (config->mode & MODE_COPY))
 		convert = sconvert_passthrough.name;
 
 	json_t *jconvert = json_object_get(jconfig, "convert");
