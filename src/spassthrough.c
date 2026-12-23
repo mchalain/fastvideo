@@ -177,6 +177,12 @@ EXT_API void *spassthrough_create(const char *devicename, device_type_e type, Pa
 				err("spassthrough: %s convert create failed", config->parent.name);
 		}
 	}
+	dev->size = dev->config->parent.stride * dev->config->parent.height;
+	if (!dev->size)
+	{
+		dev->size = dev->config->parent.width * dev->config->parent.height * sizeof(uint32_t);
+		dev->config->parent.fourcc = FOURCC_AB24;
+	}
 	return dev;
 }
 
@@ -437,6 +443,16 @@ EXT_API int spassthrough_requestbuffer(Passthrough_t *dev, enum buf_type_e t, ..
 		case (buf_type_memory_master):
 		{
 			if (!dev->buffers || !dev->mems)
+			{
+				void *mems[4] = {0};
+				ret = _passthrough_createbuffers(dev, 4, mems, NULL, NULL, dev->size, 1);
+				if (!ret && dev->dup)
+					ret = _passthrough_createbuffers(dev->dup, dev->nbuffers, dev->mems,
+						dev->dmabufs, dev->offsets, dev->size, config->mode & MODE_COPY);
+				if (ret)
+					_passthrough_freebuffers(dev);
+			}
+			if (!dev->buffers || !dev->mems)
 				break;
 			int *ntargets = va_arg(ap, int *);
 			void ***targets = va_arg(ap, void ***);
@@ -494,6 +510,16 @@ EXT_API int spassthrough_requestbuffer(Passthrough_t *dev, enum buf_type_e t, ..
 		break;
 		case buf_type_dmabuf_master:
 		{
+			if (!dev->buffers || !dev->dmabufs)
+			{
+				int dmabufs[4] = {0};
+				ret = _passthrough_createbuffers(dev, 4, NULL, dmabufs, NULL, dev->size, 1);
+				if (!ret && dev->dup)
+					ret = _passthrough_createbuffers(dev->dup, dev->nbuffers, dev->mems,
+						dev->dmabufs, dev->offsets, dev->size, config->mode & MODE_COPY);
+				if (ret)
+					_passthrough_freebuffers(dev);
+			}
 			if (!dev->buffers || !dev->dmabufs)
 				break;
 			int *ntargets = va_arg(ap, int *);
