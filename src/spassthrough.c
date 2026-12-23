@@ -24,6 +24,7 @@ static int _passthrough_setflags(Passthrough_t *dev, FrameBuffer_t *buffer, int 
 
 #define BUFFER_MAPPED 0x01
 #define BUFFER_ALLOCATED 0x02
+#define BUFFER_CREATED 0x04
 typedef struct Passthrought_Buffer_s Passthrought_Buffer_t;
 struct Passthrought_Buffer_s
 {
@@ -35,6 +36,7 @@ struct Passthrought_Buffer_s
 #define MODE_TEE 0x02
 #define MODE_DRYRUN 0x04
 #define MODE_COPY 0x08
+#define MODE_MASTER 0x20
 
 typedef struct Passthrough_s Passthrough_t;
 struct Passthrough_s
@@ -103,6 +105,8 @@ DeviceConf_t * spassthrough_createconfig(const char *name)
 		config->mode |= MODE_COPY;
 	if (sconfig_option(name, "dryrun"))
 		config->mode |= MODE_DRYRUN;
+	if (sconfig_option(name, "master"))
+		config->mode |= MODE_MASTER;
 	if (sconfig_option(name, "shoot"))
 		config->mode |= MODE_DRYRUN | MODE_SHOOT;
 	return &config->parent;
@@ -172,6 +176,7 @@ EXT_API void *spassthrough_create(const char *devicename, device_type_e type, Pa
 			{
 				dev->copy = config->convert->ops.convert;
 				config->mode |= (config->convert->copy)?MODE_COPY:0;
+				config->mode |= (config->convert->master)?MODE_MASTER:0;
 			}
 			else
 				err("spassthrough: %s convert create failed", config->parent.name);
@@ -220,8 +225,13 @@ EXT_API void *spassthrough_duplicate(Passthrough_t *dev, Passthrough_config_t **
 		dup->config->parent.stride *= dev->resize.numerator;
 		dup->config->parent.stride /= dev->resize.denominator;
 	}
-	/// only the main dev must manage the copy buffers, but dup dev contains the buffers
-	dup->config->mode &= ~MODE_COPY;
+	if ((dup->config->mode & MODE_COPY) && dup->nsplits > 1 && !(dup->config->mode & MODE_MASTER))
+	{
+		warn("spassthrough: %s split copy, master mode forced", config->parent.name);
+		dup->config->mode |= MODE_MASTER;
+	}
+	dev->config->mode &= ~MODE_COPY;
+	dev->config->mode &= ~MODE_MASTER;
 	if (dev->config->branch.type != 0)
 	{
 		const FastVideoDevice_ops_t *opss[] = {
@@ -279,13 +289,14 @@ static int _passthrough_createbuffers(Passthrough_t *dev, int nmems, void **mems
 	}
 	for (int i = 0; i < dev->nbuffers; i++)
 	{
+		int spliter = (i % nsplits) ;
 		Passthrought_Buffer_t *pbuf = calloc(1, sizeof(*pbuf));
-		if (copy)
+		if (copy && (dev->config->mode & MODE_MASTER))
 		{
-			void *dmamem = SDMABUF_FAILED;
 			if (dmabufs &&
 				(tdmabufs[i] = sdmabuf_create(spassthrough, dev->size)) > 0)
 			{
+				pbuf->mode |= BUFFER_CREATED;
 				dmabufs = tdmabufs;
 			}
 			else if (mems && (tmems[i] = malloc(dev->size)) != NULL)
@@ -314,21 +325,24 @@ static int _passthrough_createbuffers(Passthrough_t *dev, int nmems, void **mems
 		}
 		dev->buffers[i].id = i;
 		dev->buffers[i].size = dev->size;
-		dev->buffers[i].map_offset = (i % nsplits) * dev->size;
+		dev->buffers[i].map_offset = spliter * dev->size;
 		if (offsets)
 			dev->buffers[i].map_offset += offsets[i / nsplits];
 
 		if (dmabufs)
 		{
 			dev->buffers[i].dma_buf = dmabufs[i / nsplits];
-			dev->buffers[i].mem = sdmabuf_map(dev->buffers[i].dma_buf, dev->buffers[i].size, copy);
-			if (dev->buffers[i].mem != SDMABUF_FAILED && pbuf)
-			{
-				pbuf->mode |= BUFFER_MAPPED;
-			}
+			if (!spliter)
+				dev->buffers[i].mem = sdmabuf_map(dev->buffers[i].dma_buf, dev->buffers[i].size * nsplits, copy);
 			else
+				dev->buffers[i].mem = dev->buffers[i - spliter].mem;
+			if (!spliter && dev->buffers[i].mem != SDMABUF_FAILED)
 			{
-				if (copy)
+				dev->buffers[i].map_size = dev->buffers[i].size * nsplits;
+			}
+			else if (dev->buffers[i].mem == SDMABUF_FAILED)
+			{
+				if (pbuf->mode & BUFFER_CREATED)
 					sdmabuf_destroy(dev->buffers[i].dma_buf);
 				err("spassthrough: impossible to map the input buffer %m");
 				return -1;
@@ -374,11 +388,13 @@ static void _passthrough_releasebuffer(Passthrough_t *dev, int i)
 	Passthrought_Buffer_t *pbuf = buffer->private;
 	if (!pbuf)
 		return;
-	if (pbuf->mode & BUFFER_MAPPED)
-		sdmabuf_unmap(buffer->mem, buffer->size);
+	if (buffer->map_size)
+		sdmabuf_unmap(buffer->mem, buffer->map_size);
 	if (pbuf->mode & BUFFER_ALLOCATED)
 		  free(buffer->mem);
-	sdmabuf_destroy(buffer->dma_buf);
+	if (pbuf->mode & BUFFER_CREATED)
+		sdmabuf_destroy(buffer->dma_buf);
+	free(pbuf);
 	buffer->mem = NULL;
 }
 
@@ -400,11 +416,6 @@ EXT_API int spassthrough_requestbuffer(Passthrough_t *dev, enum buf_type_e t, ..
 {
 	int ret = -1;
 	Passthrough_config_t *config = dev->config;
-	if (config->mode & MODE_COPY && !dev->dup)
-	{
-		err("spassthrough: copy mode is allowed in transfer mode");
-		config->mode &= ~MODE_COPY;
-	}
 	va_list ap;
 	va_start(ap, t);
 	switch (t)
@@ -415,24 +426,18 @@ EXT_API int spassthrough_requestbuffer(Passthrough_t *dev, enum buf_type_e t, ..
 			void **targets = va_arg(ap, void **);
 			size_t size = va_arg(ap, size_t);
 			off_t *offsets = va_arg(ap, off_t *);
-			ret = 0;
+			int copymaster = (config->mode & (MODE_COPY | MODE_MASTER));
+			if ((copymaster != MODE_COPY) && dev->parent)
+				break;
 			if (dev->buffers == NULL &&
-				_passthrough_createbuffers(dev, ntargets, targets, NULL, offsets, size, 0))
+				_passthrough_createbuffers(dev, ntargets, targets, NULL, offsets, size, copymaster))
 			{
-				ret = -1;
 				_passthrough_freebuffers(dev);
 				break;
 			}
+			ret = 0;
 			size *= dev->resize.numerator;
 			size /= dev->resize.denominator;
-			if (dev->dup &&
-				_passthrough_createbuffers(dev->dup, ntargets, targets, NULL, offsets, size,
-					(dev->config->mode & MODE_COPY)) < 0)
-			{
-				ret = -1;
-				_passthrough_freebuffers(dev);
-				break;
-			}
 			if (dev->type == device_input && dev->branch.dev)
 			{
 				dev->branch.ops->destroy(dev->branch.dev);
@@ -442,13 +447,24 @@ EXT_API int spassthrough_requestbuffer(Passthrough_t *dev, enum buf_type_e t, ..
 		break;
 		case (buf_type_memory_master):
 		{
+			if (!dev->parent)
+				config->mode |= MODE_MASTER;
+			int copymaster = (config->mode & (MODE_COPY | MODE_MASTER));
+			if ((copymaster == MODE_COPY) && dev->parent)
+				break;
 			if (!dev->buffers || !dev->mems)
 			{
-				void *mems[4] = {0};
-				ret = _passthrough_createbuffers(dev, 4, mems, NULL, NULL, dev->size, 1);
-				if (!ret && dev->dup)
-					ret = _passthrough_createbuffers(dev->dup, dev->nbuffers, dev->mems,
-						dev->dmabufs, dev->offsets, dev->size, config->mode & MODE_COPY);
+				if (dev->parent)
+				{
+					Passthrough_t *parent = dev->parent;
+					ret = _passthrough_createbuffers(dev, parent->nbuffers, parent->mems,
+						parent->dmabufs, parent->offsets, parent->size, config->mode & MODE_COPY);
+				}
+				else
+				{
+					void *mems[4] = {0};
+					ret = _passthrough_createbuffers(dev, 4, mems, NULL, NULL, dev->size, 1);
+				}
 				if (ret)
 					_passthrough_freebuffers(dev);
 			}
@@ -481,26 +497,20 @@ EXT_API int spassthrough_requestbuffer(Passthrough_t *dev, enum buf_type_e t, ..
 			int *targets = va_arg(ap, int *);
 			size_t size = va_arg(ap, size_t);
 			off_t *offsets = va_arg(ap, off_t *);
-			ret = 0;
+			int copymaster = (config->mode & (MODE_COPY | MODE_MASTER));
+			if ((copymaster != MODE_COPY) && dev->parent)
+				break;
 			if (dev->buffers == NULL &&
-				_passthrough_createbuffers(dev, ntargets, NULL, targets, offsets, size, 0))
+				_passthrough_createbuffers(dev, ntargets, NULL, targets, offsets, size, copymaster))
 			{
 				err("spassthrough: impossible to map the input buffer");
 				_passthrough_freebuffers(dev);
-				ret = -1;
 				break;
 			}
+			ret = 0;
 			/// prepare buffers for output stream.
 			size *= dev->resize.numerator;
 			size /= dev->resize.denominator;
-			if (dev->dup &&
-				_passthrough_createbuffers(dev->dup, ntargets, NULL, targets, offsets, size,
-					(dev->config->mode & MODE_COPY)) < 0)
-			{
-				ret = -1;
-				_passthrough_freebuffers(dev);
-				break;
-			}
 			if (dev->type == device_input && dev->branch.dev)
 			{
 				dev->branch.ops->destroy(dev->branch.dev);
@@ -510,13 +520,24 @@ EXT_API int spassthrough_requestbuffer(Passthrough_t *dev, enum buf_type_e t, ..
 		break;
 		case buf_type_dmabuf_master:
 		{
+			if (!dev->parent)
+				config->mode |= MODE_MASTER;
+			int copymaster = (config->mode & (MODE_COPY | MODE_MASTER));
+			if ((copymaster == MODE_COPY) && dev->parent)
+				break;
 			if (!dev->buffers || !dev->dmabufs)
 			{
-				int dmabufs[4] = {0};
-				ret = _passthrough_createbuffers(dev, 4, NULL, dmabufs, NULL, dev->size, 1);
-				if (!ret && dev->dup)
-					ret = _passthrough_createbuffers(dev->dup, dev->nbuffers, dev->mems,
-						dev->dmabufs, dev->offsets, dev->size, config->mode & MODE_COPY);
+				if (dev->parent)
+				{
+					Passthrough_t *parent = dev->parent;
+					ret = _passthrough_createbuffers(dev, parent->nbuffers, parent->mems,
+						parent->dmabufs, parent->offsets, parent->size, config->mode & MODE_COPY);
+				}
+				else
+				{
+					int dmabufs[4] = {0};
+					ret = _passthrough_createbuffers(dev, 4, NULL, dmabufs, NULL, dev->size, 1);
+				}
 				if (ret)
 					_passthrough_freebuffers(dev);
 			}
@@ -745,8 +766,8 @@ static int _passthrough_publish(Passthrough_t *dev, FrameBuffer_t *buffer)
 		}
 		else
 		{
-			if (buffer->mem)
-				part->mem = buffer->mem + j * partsize;
+			if (buffer->mem && !(buffer->map_size))
+				part->mem = buffer->mem;
 			part->dma_buf = buffer->dma_buf;
 			part->bytesused = partsize;
 		}
@@ -855,7 +876,7 @@ EXT_API int spassthrough_queue_output(Passthrough_t *dev, int index, void *mem, 
 	}
 	buffer->state = queued;
 	spassthrough_dbg("spassthrough:   queue output buffer %d", buffer->id);
-	if (mem)
+	if (mem && !(buffer->map_size))
 		buffer->mem = mem;
 	if (bytesused == 0)
 		bytesused = buffer->size;
@@ -1021,6 +1042,10 @@ EXT_API int spassthrough_loadjsonconfiguration(void *arg, void *entry)
 		json_t *type = json_object_get(branch, "type");
 		config->branch.type = json_string_value(type);
 	}
+
+	json_t *jmaster = json_object_get(jconfig, "master");
+	if (jmaster && json_is_true(jmaster))
+		config->mode |= MODE_MASTER;
 
 	const char *convert = NULL;
 	json_t *jcopy = json_object_get(jconfig, "copy");

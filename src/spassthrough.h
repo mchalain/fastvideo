@@ -33,7 +33,8 @@ struct Convert_s
 	const char *name;
 	union {
 		struct {
-			int reserved:15;
+			int reserved:14;
+			int master:1;
 			int copy:1;
 		};
 		short int mode;
