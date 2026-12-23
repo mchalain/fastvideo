@@ -90,6 +90,8 @@ EXT_API File_t * sfile_create(const char *filename, device_type_e type, FileConf
 	}
 	if (config && config->proto)
 		ops = config->proto;
+	if (config->parent.fps == (uint32_t)-1)
+		config->parent.fps = 0;
 	void *ctx = ops->create(&config->protoconf, &config->parent.definition);
 	if (ctx == NULL)
 		return NULL;
@@ -387,11 +389,12 @@ EXT_API int sfile_dequeue(File_t *dev, void **mem, size_t *bytesused, int *flags
 		return -1;
 	}
 	int ret = buffer - dev->buffers;
-	if (dev->type == device_input && dev->config->parent.fps)
+	int fps = (int)dev->config->parent.fps;
+	if (dev->type == device_input && fps != 0)
 	{
-		useconds_t usec = -dev->config->parent.fps * 1000000;
-		if (dev->config->parent.fps > 0)
-			usec = 1000000 / dev->config->parent.fps;
+		useconds_t usec = -fps * 1000000;
+		if (fps > 0)
+			usec = 1000000 / fps;
 		usleep(usec);
 	}
 		dev->frames++;
@@ -609,12 +612,15 @@ DeviceConf_t * sfile_createconfig(const char *name)
 {
 	FileConfig_t *devconfig = NULL;
 
-	/// this is possible if name variable exits when "create" is called
 	devconfig = calloc(1, sizeof(FileConfig_t));
+	devconfig->parent.fps = -1;
 	sconfig_initproto(&devconfig->protoconf, name);
 #ifdef HAVE_JANSSON
 	devconfig->parent.ops.loadconfiguration = sfile_loadjsonconfiguration;
 #endif
+	const char *fps = sconfig_option(name, "fps");
+	if (fps)
+		devconfig->parent.fps = sconfig_intoption(fps);
 	return (DeviceConf_t *)devconfig;
 }
 
