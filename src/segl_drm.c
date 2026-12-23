@@ -5,6 +5,7 @@
 #include <errno.h>
 #include <inttypes.h>
 #include <poll.h>
+#include <sys/eventfd.h>
 
 #include <GLES2/gl2.h>
 #include <EGL/egl.h>
@@ -57,10 +58,18 @@ typedef enum {
 } properties_id;
 
 typedef struct EGLWritebackBuffer_s EGLWritebackBuffer_t;
+enum
+{
+	SEGL_WB_IDLE,
+	SEGL_WB_WAITING,
+	SEGL_WB_DONE,
+};
 struct EGLWritebackBuffer_s
 {
 	uint32_t fb_id;
 	int fence;
+	int state;
+	EGLWritebackBuffer_t *next;
 };
 
 typedef struct EGLExportDRMWriteback_s EGLExportDRMWriteback_t;
@@ -71,7 +80,35 @@ struct EGLExportDRMWriteback_s
 	uint32_t connector_id;
 	EGLWritebackBuffer_t *pending;
 	uint32_t fourcc;
+	EGLWritebackBuffer_t *waiting;
+	EGLWritebackBuffer_t *waitingend;
+	int eventfd;
 };
+
+static int _egl_writeback_busy(EGLExportDRMWriteback_t *ctx, EGLWritebackBuffer_t *wbbuffer)
+{
+	int busy = 0;
+	busy = (wbbuffer->state == SEGL_WB_WAITING);
+	return busy;
+}
+
+static void _egl_writeback_wait(EGLExportDRMWriteback_t *ctx, EGLWritebackBuffer_t *wbbuffer)
+{
+	/// the buffer was never dequeued (dropped): its count is not useful anymore
+	if (wbbuffer->state == SEGL_WB_DONE)
+	{
+		uint64_t value;
+		if (read(ctx->eventfd, &value, sizeof(value)) < 0)
+			dbg("segl: drm writeback eventfd empty");
+	}
+	wbbuffer->state = SEGL_WB_WAITING;
+	wbbuffer->next = NULL;
+	if (ctx->waitingend)
+		ctx->waitingend->next = wbbuffer;
+	else
+		ctx->waiting = wbbuffer;
+	ctx->waitingend = wbbuffer;
+}
 
 static struct drm_s {
 	uint32_t fourcc;
@@ -220,7 +257,11 @@ static uint32_t find_crtc_for_connector(int fd, const drmModeRes *resources,
 	return -1;
 }
 
+/// refresh rate (Hz) of the mode built for a writeback connector: the writeback
+/// produces at most one frame per refresh, it must be above the pipeline rate
+#ifndef SEGL_MANUAL_VREFRESH
 #define SEGL_MANUAL_VREFRESH 60
+#endif
 
 static int build_manual_mode(drmModeRes *resources, uint32_t width, uint32_t height, drmModeModeInfo *mode)
 {
@@ -492,6 +533,19 @@ static void page_flip_handler(int fd, unsigned int frame,
 		  unsigned int sec, unsigned int usec, void *data)
 {
 	struct drm_s *drm = (struct drm_s *)data;
+	if (drm->writeback && drm->writeback->waiting)
+	{
+		EGLWritebackBuffer_t *wbbuffer = drm->writeback->waiting;
+		drm->writeback->waiting = wbbuffer->next;
+		if (drm->writeback->waiting == NULL)
+			drm->writeback->waitingend = NULL;
+		wbbuffer->next = NULL;
+		wbbuffer->fence = -1;
+		wbbuffer->state = SEGL_WB_DONE;
+		uint64_t value = 1;
+		if (write(drm->writeback->eventfd, &value, sizeof(value)) < 0)
+			err("segl: drm writeback eventfd error %m");
+	}
 	drm->waiting_for_flip = 0;
 }
 
@@ -944,6 +998,12 @@ static int native_flush(void *native_ctx)
 	{
 		wbbuffer = drm->writeback->pending;
 		drm->writeback->pending = NULL;
+		/// a dropped buffer reused before the end of its previous writeback
+		if (wbbuffer && _egl_writeback_busy(drm->writeback, wbbuffer))
+		{
+			warn("segl: drm writeback buffer still busy, image not written");
+			wbbuffer = NULL;
+		}
 	}
 	if (wbbuffer)
 	{
@@ -961,10 +1021,17 @@ static int native_flush(void *native_ctx)
 	ret = drmModeAtomicCommit(drm->fd, req, drm->flags, drm);
 	drmModeAtomicFree(req);
 	drm->flags = DRM_MODE_PAGE_FLIP_EVENT | DRM_MODE_ATOMIC_NONBLOCK;
+	/// native_sync waits DRM_MODE_PAGE_FLIP_EVENT
+	if (!ret)
+		drm->waiting_for_flip = 1;
+	if (!ret && wbbuffer && wbbuffer->fence >= 0)
+		_egl_writeback_wait(drm->writeback, wbbuffer);
 #else
 	drm->waiting_for_flip = 1;
 	ret = drmModePageFlip(drm->fd, drm->crtc_id, fb->fb_id,
 			DRM_MODE_PAGE_FLIP_EVENT, drm);
+	if (!ret && wbbuffer && wbbuffer->fence >= 0)
+		_egl_writeback_wait(drm->writeback, wbbuffer);
 #endif
 	if (ret)
 	{
@@ -987,6 +1054,9 @@ static int native_sync(void *native_ctx)
 			.version = DRM_EVENT_CONTEXT_VERSION,
 			.page_flip_handler = page_flip_handler,
 	};
+	/// no commit in progress
+	if (!drm.waiting_for_flip)
+		return 0;
 	drmHandleEvent(drm.fd, &evctx);
 	if (drm.waiting_for_flip)
 	{
@@ -1115,6 +1185,14 @@ static void *_egl_export_create(EGL_t *dev, EGLDisplay eglDisplay, EGLContext eg
 	drmModeObjectSetProperty(ctx->fd, ctx->connector_id, DRM_MODE_OBJECT_CONNECTOR,
 			drm.properties[SDRM_PROPID_CRTC_ID], drm.crtc_id);
 	drmModeFreeResources(resources);
+	ctx->eventfd = eventfd(0, EFD_NONBLOCK | EFD_SEMAPHORE | EFD_CLOEXEC);
+	if (ctx->eventfd < 0)
+	{
+		err("segl: drm writeback eventfd error %m");
+		close(ctx->fd);
+		free(ctx);
+		return NULL;
+	}
 	drm.writeback = ctx;
 	return ctx;
 }
@@ -1209,6 +1287,7 @@ static int _egl_export_setbuffer(void *arg, GLBuffer_t *buffer)
 
 static int _egl_export_flush(void *arg, GLBuffer_t *buffer)
 {
+	EGLExportDRMWriteback_t *ctx = (EGLExportDRMWriteback_t *)arg;
 	EGLWritebackBuffer_t *wbbuffer = buffer->private;
 	if (wbbuffer == NULL || wbbuffer->fence < 0)
 		return 0;
@@ -1230,8 +1309,10 @@ static int _egl_export_releasebuffer(void *arg, GLBuffer_t *buffer)
 	EGLWritebackBuffer_t *wbbuffer = buffer->private;
 	if (wbbuffer == NULL)
 		return 0;
-	if (wbbuffer->fence >= 0)
+	/// the thread closes the fence of a waiting buffer
+	if (wbbuffer->state != SEGL_WB_WAITING && wbbuffer->fence >= 0)
 		close(wbbuffer->fence);
+	wbbuffer->fence = -1;
 	drmModeRmFB(ctx->fd, wbbuffer->fb_id);
 	if (buffer->dma_fd > 0)
 		close(buffer->dma_fd);
@@ -1243,9 +1324,9 @@ static int _egl_export_releasebuffer(void *arg, GLBuffer_t *buffer)
 
 static int _egl_export_fd(void *arg)
 {
-	/// the fence could be given to select, but it was too slow:
-	/// the export flush waits it instead
-	return -1;
+	/// the writeback thread counts the written buffers
+	EGLExportDRMWriteback_t *ctx = (EGLExportDRMWriteback_t *)arg;
+	return ctx->eventfd;
 }
 
 static void _egl_export_destroy(void *arg)
@@ -1253,6 +1334,7 @@ static void _egl_export_destroy(void *arg)
 	EGLExportDRMWriteback_t *ctx = (EGLExportDRMWriteback_t *)arg;
 	if (drm.writeback == ctx)
 		drm.writeback = NULL;
+	close(ctx->eventfd);
 	if (ctx->fd >= 0)
 		close(ctx->fd);
 	free(ctx);
