@@ -17,6 +17,7 @@
 #include "log.h"
 
 #define MAX_BUFFERS 4
+#define MODE_MASTER 0x01
 
 extern const Proto_t proto_file;
 
@@ -36,6 +37,7 @@ struct File_s
 	uint32_t height;
 	uint32_t fourcc;
 	device_type_e type;
+	int mode;
 	uint8_t	bpp;
 	uint8_t nbuffers;
 	FrameBuffer_t *buffers;
@@ -50,6 +52,28 @@ struct File_s
 };
 
 EXT_API int sfile_queue(File_t *dev, int index, void *mem, size_t bytesused, int flags);
+
+static void _sfile_freebuffers(File_t *dev)
+{
+	if (dev->buffers == NULL)
+		return;
+	for (int i = 0; i < dev->nbuffers; i++)
+	{
+		FrameBuffer_t *buffer = &dev->buffers[i];
+		if (buffer->dma_buf > 0 && buffer->mem && buffer->mem != SDMABUF_FAILED)
+			sdmabuf_unmap((char *)buffer->mem - buffer->map_offset,
+				buffer->map_offset + buffer->map_size);
+		if ((dev->mode & MODE_MASTER) && buffer->dma_buf > 0)
+			sdmabuf_destroy(buffer->dma_buf);
+		else if ((dev->mode & MODE_MASTER))
+			free(buffer->mem);
+		dev->buffers[i].map_size = 0;
+	}
+	free(dev->buffers);
+	dev->buffers = NULL;
+	dev->nbuffers = 0;
+	dev->mode &= ~MODE_MASTER;
+}
 
 static int _sfile_convert_init(File_t *dev, size_t outsize)
 {
@@ -192,14 +216,18 @@ EXT_API File_t * sfile_create(const char *filename, device_type_e type, FileConf
 				outsize /= dev->convert->resize.denominator;
 			}
 		}
+		dev->mode |= MODE_MASTER;
 		for (int i = 0; i < MAX_BUFFERS; i++, dev->nbuffers++)
 		{
 			int dma_buf = sdmabuf_create("sfile", outsize);
 			if (dma_buf < 0)
 				dev->buffers[i].mem = calloc(1, outsize);
 			else
+			{
 				dev->buffers[i].mem = sdmabuf_map(dma_buf, outsize, 1);
-			if (!dev->buffers[i].mem)
+				dev->buffers[i].map_size = outsize;
+			}
+			if (!dev->buffers[i].mem || dev->buffers[i].mem == SDMABUF_FAILED)
 			{
 				err("sfile: buffer allocation error %m");
 				break;
@@ -238,6 +266,7 @@ EXT_API int sfile_requestbuffer(File_t *dev, enum buf_type_e t, ...)
 				if (i < (nmem - 1))
 					buffers[i].next = &buffers[i + 1];
 			}
+			_sfile_freebuffers(dev);
 			dev->buffers = buffers;
 			dev->nbuffers = nmem;
 			if (!dev->outmem && dev->config->convert)
@@ -301,6 +330,7 @@ EXT_API int sfile_requestbuffer(File_t *dev, enum buf_type_e t, ...)
 					ret = -1;
 					break;
 				}
+				buffers[i].map_size = size;
 				buffers[i].mem = (char *)mapped + buffers[i].map_offset;
 				if (i < (ntargets - 1))
 					buffers[i].next = &buffers[i + 1];
@@ -309,10 +339,11 @@ EXT_API int sfile_requestbuffer(File_t *dev, enum buf_type_e t, ...)
 			{
 				for (int i = 0; i < nmapped; i++)
 					sdmabuf_unmap((char *)buffers[i].mem - buffers[i].map_offset,
-						buffers[i].map_offset + buffers[i].size);
+						buffers[i].map_offset + buffers[i].map_size);
 				free(buffers);
 				break;
 			}
+			_sfile_freebuffers(dev);
 			dev->buffers = buffers;
 			dev->nbuffers = ntargets;
 			if (!dev->outmem && dev->config->convert)
@@ -543,13 +574,7 @@ EXT_API void sfile_destroy(File_t *dev)
 		dev->convert->ops.destroy(dev->convert_ctx);
 	if (dev->outmem)
 		free(dev->outmem);
-	for (int i = 0; i < dev->nbuffers; i++)
-		if (dev->buffers[i].dma_buf > 0 && dev->buffers[i].mem &&
-			dev->buffers[i].mem != SDMABUF_FAILED)
-			sdmabuf_unmap((char *)dev->buffers[i].mem - dev->buffers[i].map_offset,
-				dev->buffers[i].map_offset + dev->buffers[i].size);
-	if (dev->nbuffers > 0)
-		free(dev->buffers);
+	_sfile_freebuffers(dev);
 	sconfig_finalproto(&dev->config->protoconf);
 	if (dev->config)
 		free(dev->config);
