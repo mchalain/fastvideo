@@ -97,6 +97,7 @@ struct FrameBuffer_s
 	int id;
 	void *mem;
 	off_t map_offset;
+	size_t map_size;
 	int dma_buf;
 	int nplanes;
 	struct {
