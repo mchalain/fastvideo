@@ -64,6 +64,7 @@ struct Hailo_s
 	volatile int pending;
 	void **mems;
 	int input_allocated;
+	int input_dmabuf;
 };
 
 EXT_API int shailo_loadjsonconfiguration(void *arg, void *entry);
@@ -307,6 +308,11 @@ EXT_API int shailo_requestbuffer(Hailo_t *dev, enum buf_type_e t, ...)
 			int ntargets = va_arg(ap, int);
 			void **targets = va_arg(ap, void **);
 			size_t size = va_arg(ap, size_t);
+			if (size < frame_size)
+			{
+				warn("shailo: buffers of %zu bytes smaller than the model input %zu, letterbox", size, frame_size);
+				break;
+			}
 			if (frame_size != size)
 				err("shailo: framesize mismatch %zu != %zu", frame_size, size);
 			dev->buffers = calloc(ntargets, sizeof(*dev->buffers));
@@ -329,6 +335,11 @@ EXT_API int shailo_requestbuffer(Hailo_t *dev, enum buf_type_e t, ...)
 			int ntargets = va_arg(ap, int);
 			int *targets = va_arg(ap, int *);
 			size_t size = va_arg(ap, size_t);
+			if (size < frame_size)
+			{
+				warn("shailo: buffers of %zu bytes smaller than the model input %zu, letterbox", size, frame_size);
+				break;
+			}
 			if (frame_size != size)
 				err("shailo: framesize mismatch %zu != %zu", frame_size, size);
 			dev->buffers = calloc(ntargets, sizeof(*dev->buffers));
@@ -349,6 +360,66 @@ EXT_API int shailo_requestbuffer(Hailo_t *dev, enum buf_type_e t, ...)
 				dev->nbuffers = i + 1;
 			}
 			_hailo_linkring(dev->buffers, dev->nbuffers);
+		}
+		break;
+		case buf_type_dmabuf | buf_type_master:
+		{
+			if (dev->type != device_output)
+				break;
+			size_t frame_size = hailo_get_input_stream_frame_size(dev->input_stream);
+			dev->nbuffers = dev->config->nbuffers;
+			dev->buffers = calloc(dev->nbuffers, sizeof(*dev->buffers));
+			int *fds = calloc(dev->nbuffers, sizeof(*fds));
+			int i;
+			for (i = 0; i < dev->nbuffers; i++)
+			{
+				int fd = sdmabuf_create(dev->config->parent.name, frame_size);
+				if (fd <= 0)
+				{
+					err("shailo: %s input dma_buf allocation failed", dev->config->parent.name);
+					break;
+				}
+				void *buf = sdmabuf_map(fd, frame_size, 1);
+				if (buf == (void *)(long)-1)
+				{
+					err("shailo: %s input dma_buf mapping failed", dev->config->parent.name);
+					sdmabuf_destroy(fd);
+					break;
+				}
+				sdmabuf_sync(fd, 1);
+				/// fill buffer with grey
+				memset(buf, 128, frame_size);
+				sdmabuf_sync(fd, 0);
+				dev->buffers[i].id = i;
+				dev->buffers[i].dma_buf = fd;
+				dev->buffers[i].mem = buf;
+				dev->buffers[i].size = frame_size;
+				dev->buffers[i].private = dev;
+				fds[i] = fd;
+			}
+			dev->nbuffers = i;
+			if (i == 0)
+			{
+				free(fds);
+				free(dev->buffers);
+				dev->buffers = NULL;
+				break;
+			}
+			_hailo_linkring(dev->buffers, dev->nbuffers);
+			dev->input_allocated = 1;
+			dev->input_dmabuf = 1;
+			int *ntargets = va_arg(ap, int *);
+			int **targets = va_arg(ap, int **);
+			size_t *size = va_arg(ap, size_t *);
+			if (ntargets != NULL)
+				*ntargets = dev->nbuffers;
+			if (targets != NULL)
+				*targets = fds;
+			else
+				free(fds);
+			if (size != NULL)
+				*size = frame_size;
+			ret = 0;
 		}
 		break;
 		case buf_type_memory_master:
@@ -496,7 +567,7 @@ EXT_API int shailo_queue(Hailo_t *dev, int id, void *mem, size_t bytesused, int 
 	}
 
 	shailo_dbg("shailo:   queue output buffer %d", id);
-	if (bytesused == 0)
+	if (bytesused < buffer->size)
 		bytesused = buffer->size;
 	buffer->flags = flags;
 	if (bytesused > buffer->size)
@@ -504,7 +575,7 @@ EXT_API int shailo_queue(Hailo_t *dev, int id, void *mem, size_t bytesused, int 
 		warn("shailo: buffer too small %zu %zu", buffer->size, bytesused);
 	}
 
-	if (mem == NULL)
+	if (mem == NULL || dev->input_dmabuf)
 		mem = buffer->mem;
 	if (mem == NULL)
 	{
@@ -618,7 +689,14 @@ EXT_API void shailo_destroy(Hailo_t *dev)
 			close(dev->completion_fd);
 		if (dev->input_allocated)
 		{
-			for (int i = 0; i < dev->nbuffers; i++)
+			for (int i = 0; i < dev->nbuffers && dev->input_dmabuf; i++)
+			{
+				if (dev->buffers[i].mem)
+					sdmabuf_unmap(dev->buffers[i].mem, dev->buffers[i].size);
+				if (dev->buffers[i].dma_buf)
+					sdmabuf_destroy(dev->buffers[i].dma_buf);
+			}
+			for (int i = 0; i < dev->nbuffers && !dev->input_dmabuf; i++)
 			{
 #ifdef HAILO_DMABUF_ALLOC
 				if (dev->buffers[i].mem)
