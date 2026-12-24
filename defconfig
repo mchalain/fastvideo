@@ -25,6 +25,9 @@ SEGL_INFLIGHT=n
 # with the fence file descriptor instead of blocking the main loop
 # (without effect with SEGL_INFLIGHT, which uses the fence file descriptor too)
 SEGL_FENCEFD=n
+# the drm native checks the event of the end of the commit (poll without timeout)
+# before reading it: segl_dequeue() never blocks the main loop into drmHandleEvent()
+SEGL_DRM_POLLSYNC=n
 # a thread waits the fence of the drm writeback and signals the next device with an eventfd
 # (without it, the main loop blocks on the fence poll for each image)
 SEGL_DRM_THREADED=y

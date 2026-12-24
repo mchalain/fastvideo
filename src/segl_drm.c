@@ -1075,7 +1075,13 @@ static int native_sync(void *native_ctx)
 	/// no commit in progress
 	if (!drm.waiting_for_flip)
 		return 0;
+#ifdef SEGL_DRM_POLLSYNC
+	struct pollfd pfd = {.fd = drm.fd, .events = POLLIN};
+	if (poll(&pfd, 1, 0) > 0)
+		drmHandleEvent(drm.fd, &evctx);
+#else
 	drmHandleEvent(drm.fd, &evctx);
+#endif
 	if (drm.waiting_for_flip)
 	{
 		errno = EAGAIN;
