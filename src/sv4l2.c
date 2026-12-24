@@ -846,6 +846,30 @@ int sv4l2_requestbuffer_dmabuf(V4L2_t *dev, int count)
 			return -1;
 		}
 	}
+	else if (dev->buffers)
+	{
+		for (int i = 0; i < dev->nbuffers; i++)
+		{
+			for (int k = 0; k < dev->nplanes; k++)
+			{
+				if (dev->buffers[i].map[k] && dev->buffers[i].map[k] != MAP_FAILED)
+					munmap(dev->buffers[i].map[k], dev->buffers[i].ops.getsize(&dev->buffers[i], k));
+				dev->buffers[i].map[k] = NULL;
+			}
+		}
+		struct v4l2_requestbuffers req = {0};
+		req.type = dev->buffers[0].v4l2.type;
+		req.memory = dev->buffers[0].v4l2.memory;
+		req.count = 0;
+		if (ioctl(dev->fd, VIDIOC_REQBUFS, &req) == -1)
+		{
+			err("sv4l2: Free buffer for dma import error %m");
+			return -1;
+		}
+		free(dev->buffers);
+		dev->buffers = NULL;
+		dev->nbuffers = 0;
+	}
 
 	struct v4l2_requestbuffers req = {0};
 	req.count = count;
@@ -971,6 +995,8 @@ int sv4l2_requestbuffer(V4L2_t *dev, enum buf_type_e t, ...)
 		return -1;
 	if (t & buf_type_master)
 		dev->mode |= MODE_MASTER;
+	else
+		dev->mode &= ~MODE_MASTER;
 	va_list ap;
 	va_start(ap, t);
 	switch (t)
