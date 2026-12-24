@@ -1290,11 +1290,13 @@ DeviceConf_t * segl_createconfig(const char *name)
 		devconfig->mode |= SEGL_NOPROGRAM;
 	const char *nbuffers = sconfig_option(name, "nbuffers=");
 	if (nbuffers)
-		devconfig->nbuffers = strtol(nbuffers + 9, NULL, 10);
+		devconfig->nbuffers = sconfig_intoption(nbuffers);
+	if (!devconfig->nbuffers)
+		devconfig->nbuffers = MAX_BUFFERS;
 #ifdef SEGL_INFLIGHT
 	const char *inflight = sconfig_option(name, "inflight=");
 	if (inflight)
-		devconfig->inflight = strtol(inflight + 9, NULL, 10);
+		devconfig->inflight = sconfig_intoption(nbuffers);(inflight);
 #endif
 	return (DeviceConf_t *)devconfig;
 }
