@@ -7,6 +7,7 @@
 #include <sys/mman.h>
 #include <unistd.h>
 #include <fcntl.h>
+#include <errno.h>
 
 #include <linux/dvb/dmx.h>
 #include <linux/dvb/frontend.h>
@@ -23,6 +24,8 @@
 #define MAX_BUFFER 64
 #define MAX_PROPERTIES (DTV_IOCTL_MAX_MSGS - 2)
 #define TUNE_RETRIES 50
+
+#define MODE_READPACKET 0x01
 
 static const char sdvb_defaultdevice[] = "/dev/dvb/adapter0/demux0";
 
@@ -55,7 +58,10 @@ struct DVB_s
 	uint32_t framesize;
 	FrameBuffer_t buffers[MAX_BUFFER];
 	int nbuffers;
+	int mode;
 };
+
+#define READMODE_DMXBUFFERSIZE (1024 * 1024)
 
 static int sdvb_loadjsonsettings(DVB_t *dev, void *jconfig);
 static int sdvb_loadjsonconfiguration(void *arg, void *entry);
@@ -364,20 +370,68 @@ static int sdvb_requestbuffer(DVB_t *dev, enum buf_type_e t, ...)
 	va_start(ap, t);
 
 	struct dmx_requestbuffers reqbuffers = {0};
-	if (t & buf_type_master)
+	if ((t & buf_type_master) && !(dev->mode & MODE_READPACKET))
 	{
 		reqbuffers.count = MAX_BUFFER;
 		reqbuffers.size = dev->framesize;
-		if (ioctl(dev->fd, DMX_REQBUFS, &reqbuffers) != 0)
+		if (ioctl(dev->fd, DMX_REQBUFS, &reqbuffers) == 0)
+		{
+			dev->nbuffers = reqbuffers.count;
+			if (dev->nbuffers > MAX_BUFFER)
+				dev->nbuffers = MAX_BUFFER;
+			warn("sdvb: %d buffers of %u bytes", dev->nbuffers, reqbuffers.size);
+		}
+		else if (errno == ENOTTY)
+		{
+			warn("sdvb: demux without mmap support, read mode");
+			dev->mode |= MODE_READPACKET;
+			ioctl(dev->fd, DMX_STOP, 0);
+			if (ioctl(dev->fd, DMX_SET_BUFFER_SIZE, READMODE_DMXBUFFERSIZE) != 0)
+				warn("sdvb: demux buffer size error %m");
+		}
+		else
 		{
 			err("sdvb: request buffers error %m");
 			va_end(ap);
 			return -1;
 		}
-		dev->nbuffers = reqbuffers.count;
-		if (dev->nbuffers > MAX_BUFFER)
-			dev->nbuffers = MAX_BUFFER;
-		warn("sdvb: %d buffers of %u bytes", dev->nbuffers, reqbuffers.size);
+	}
+
+	if (dev->mode & MODE_READPACKET)
+	{
+		int ret = -1;
+		/// only memory buffers allocated here can be filled by read()
+		if (t == (buf_type_memory | buf_type_master))
+		{
+			if (dev->nbuffers == 0)
+			{
+				for (int i = 0; i < MAX_BUFFER; i++, dev->nbuffers++)
+				{
+					dev->buffers[i].mem = malloc(dev->framesize);
+					if (dev->buffers[i].mem == NULL)
+						break;
+					dev->buffers[i].id = i;
+					dev->buffers[i].size = dev->framesize;
+				}
+				warn("sdvb: %d buffers of %u bytes for read", dev->nbuffers, dev->framesize);
+			}
+			int *ntargets = va_arg(ap, int *);
+			void ***targets = va_arg(ap, void ***);
+			size_t *psize = va_arg(ap, size_t *);
+			if (targets != NULL)
+			{
+				*targets = calloc(dev->nbuffers, sizeof(void*));
+				for (int i = 0; i < dev->nbuffers; i++)
+					(*targets)[i] = dev->buffers[i].mem;
+			}
+			if (ntargets != NULL)
+				*ntargets = dev->nbuffers;
+			if (psize != NULL)
+				*psize = dev->framesize;
+			ret = (dev->nbuffers > 0)? 0 : -1;
+		}
+		va_end(ap);
+		return ret;
 	}
 
 	switch (t)
@@ -474,7 +528,9 @@ static int sdvb_fd(DVB_t *dev, int writer)
 
 static int sdvb_start(DVB_t *dev)
 {
-	for (int i = 0; i < dev->nbuffers; i++)
+	for (int i = 0; i < dev->nbuffers && (dev->mode & MODE_READPACKET); i++)
+		dev->buffers[i].state = queued;
+	for (int i = 0; i < dev->nbuffers && !(dev->mode & MODE_READPACKET); i++)
 	{
 		struct dmx_buffer buffer = {0};
 		buffer.index = i;
@@ -498,8 +554,50 @@ static int sdvb_stop(DVB_t *dev)
 	return 0;
 }
 
+static int _dvb_dequeue_read(DVB_t *dev, void **mem, size_t *bytesused, int *flags)
+{
+	FrameBuffer_t *buffer = NULL;
+	for (int i = 0; i < dev->nbuffers; i++)
+	{
+		if (dev->buffers[i].state == queued)
+		{
+			buffer = &dev->buffers[i];
+			break;
+		}
+	}
+	if (buffer == NULL)
+	{
+		/// all the buffers are used by the next device, the data stay into the demux
+		errno = EAGAIN;
+		return -1;
+	}
+	ssize_t length = read(dev->fd, buffer->mem, dev->framesize);
+	if (length < 0 && errno == EOVERFLOW)
+	{
+		/// the demux buffer was full, some packets are lost, the next read restarts
+		warn("sdvb: demux buffer overflow");
+		length = read(dev->fd, buffer->mem, dev->framesize);
+	}
+	if (length <= 0)
+	{
+		if (length == 0)
+			errno = EAGAIN;
+		return -1;
+	}
+	buffer->state = dequeued;
+	if (bytesused)
+		*bytesused = length;
+	if (flags)
+		*flags = 0;
+	if (mem)
+		*mem = buffer->mem;
+	return buffer->id;
+}
+
 static int sdvb_dequeue(DVB_t *dev, void **mem, size_t *bytesused, int *flags)
 {
+	if (dev->mode & MODE_READPACKET)
+		return _dvb_dequeue_read(dev, mem, bytesused, flags);
 	struct dmx_buffer buffer = {0};
 	if (ioctl(dev->fd, DMX_DQBUF, &buffer) != 0)
 		return -1;
@@ -516,6 +614,14 @@ static int sdvb_dequeue(DVB_t *dev, void **mem, size_t *bytesused, int *flags)
 
 static int sdvb_queue(DVB_t *dev, int index, void *mem, size_t bytesused, int flags)
 {
+	if (dev->mode & MODE_READPACKET)
+	{
+		if (index < 0 || index >= dev->nbuffers)
+			return -1;
+		/// the buffer is free again for the next read
+		dev->buffers[index].state = queued;
+		return 0;
+	}
 	struct dmx_buffer buffer = {0};
 	buffer.index = index;
 	buffer.bytesused = bytesused;
@@ -530,6 +636,8 @@ static void sdvb_destroy(DVB_t *dev)
 	if (dev->fe >= 0)
 		close(dev->fe);
 	free(dev->frontend);
+	for (int i = 0; i < dev->nbuffers && (dev->mode & MODE_READPACKET); i++)
+		free(dev->buffers[i].mem);
 	close(dev->fd);
 	free(dev);
 }
