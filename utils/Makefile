@@ -35,13 +35,10 @@ bin-$(HAVE_DRM)+=hdmi_connected
 hdmi_connected_SOURCES+=hdmi_connected.c
 hdmi_connected_LIBRARY+=libdrm
 
-ifneq ($(wildcard $(SYSROOT)/usr/include/gpiod.h),)
-  HAVE_GPIOD=y
-endif
-bin-$(HAVE_GPIOD)+=shoot
+bin-$(HAVE_LIBGPIOD)+=shoot
 shoot_SOURCES+=shoot.c
 shoot_SOURCES+=$(FASTVIDEO_SOURCES)/daemonize.c
-shoot_LIBRARY+=libgpiod
+shoot_LIBRARY+=libgpiod{-1.6.5}
 shoot_CFLAGS+=-I$(FASTVIDEO_SOURCES)
 shoot_LDFLAGS+=-L$(builddir)src
 
