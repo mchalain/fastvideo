@@ -46,6 +46,6 @@ lib-$(HAVE_HAILORT)+=fasthailo
 fasthailo_DESC="plugins library for fastvideo"
 fasthailo_SOURCES+=shailo.c
 fasthailo_LIBS+=fastvideo
-fasthailo_LIBRARY+=hailort
+fasthailo_LIBRARY+=hailort{-4.24.0}
 fasthailo_PKGCONFIG+=fasthailo
 pkgconfig-$(HAVE_HAILORT)+=fasthailo
