@@ -5,9 +5,6 @@
 #include <fcntl.h>
 #include <string.h>
 #include <sys/stat.h>
-#include <sys/mman.h>
-#include <sys/ioctl.h>
-#include <linux/dma-buf.h>
 #include <errno.h>
 
 #ifdef HAVE_JANSSON
@@ -20,6 +17,7 @@
 #include "log.h"
 
 #define MAX_BUFFERS 4
+#define MODE_MASTER 0x01
 
 extern const Proto_t proto_file;
 
@@ -39,10 +37,11 @@ struct File_s
 	uint32_t height;
 	uint32_t fourcc;
 	device_type_e type;
+	int mode;
 	uint8_t	bpp;
 	uint8_t nbuffers;
 	FrameBuffer_t *buffers;
-	int lastbufferid;
+	FrameBuffer_t *fifo;
 	char header[128];
 	size_t headerlen;
 	Convert_t *convert;
@@ -53,6 +52,28 @@ struct File_s
 };
 
 EXT_API int sfile_queue(File_t *dev, int index, void *mem, size_t bytesused, int flags);
+
+static void _sfile_freebuffers(File_t *dev)
+{
+	if (dev->buffers == NULL)
+		return;
+	for (int i = 0; i < dev->nbuffers; i++)
+	{
+		FrameBuffer_t *buffer = &dev->buffers[i];
+		if (buffer->dma_buf > 0 && buffer->mem && buffer->mem != SDMABUF_FAILED)
+			sdmabuf_unmap((char *)buffer->mem - buffer->map_offset,
+				buffer->map_offset + buffer->map_size);
+		if ((dev->mode & MODE_MASTER) && buffer->dma_buf > 0)
+			sdmabuf_destroy(buffer->dma_buf);
+		else if ((dev->mode & MODE_MASTER))
+			free(buffer->mem);
+		dev->buffers[i].map_size = 0;
+	}
+	free(dev->buffers);
+	dev->buffers = NULL;
+	dev->nbuffers = 0;
+	dev->mode &= ~MODE_MASTER;
+}
 
 static int _sfile_convert_init(File_t *dev, size_t outsize)
 {
@@ -92,6 +113,8 @@ EXT_API File_t * sfile_create(const char *filename, device_type_e type, FileConf
 	}
 	if (config && config->proto)
 		ops = config->proto;
+	if (config->parent.fps == (uint32_t)-1)
+		config->parent.fps = 0;
 	void *ctx = ops->create(&config->protoconf, &config->parent.definition);
 	if (ctx == NULL)
 		return NULL;
@@ -193,14 +216,18 @@ EXT_API File_t * sfile_create(const char *filename, device_type_e type, FileConf
 				outsize /= dev->convert->resize.denominator;
 			}
 		}
+		dev->mode |= MODE_MASTER;
 		for (int i = 0; i < MAX_BUFFERS; i++, dev->nbuffers++)
 		{
 			int dma_buf = sdmabuf_create("sfile", outsize);
 			if (dma_buf < 0)
 				dev->buffers[i].mem = calloc(1, outsize);
 			else
+			{
 				dev->buffers[i].mem = sdmabuf_map(dma_buf, outsize, 1);
-			if (!dev->buffers[i].mem)
+				dev->buffers[i].map_size = outsize;
+			}
+			if (!dev->buffers[i].mem || dev->buffers[i].mem == SDMABUF_FAILED)
 			{
 				err("sfile: buffer allocation error %m");
 				break;
@@ -228,15 +255,18 @@ EXT_API int sfile_requestbuffer(File_t *dev, enum buf_type_e t, ...)
 			int nmem = va_arg(ap, int);
 			void **mems = va_arg(ap, void **);
 			size_t size = va_arg(ap, size_t);
+			off_t *offsets = va_arg(ap, off_t *);
 			FrameBuffer_t *buffers = NULL;
 			buffers = calloc(nmem, sizeof(FrameBuffer_t));
 			for (int i = 0; i < nmem; i++)
 			{
-				buffers[i].mem = mems[i];
+				buffers[i].map_offset = offsets ? offsets[i] : 0;
+				buffers[i].mem = (char *)mems[i] + buffers[i].map_offset;
 				buffers[i].size = size;
 				if (i < (nmem - 1))
 					buffers[i].next = &buffers[i + 1];
 			}
+			_sfile_freebuffers(dev);
 			dev->buffers = buffers;
 			dev->nbuffers = nmem;
 			if (!dev->outmem && dev->config->convert)
@@ -254,6 +284,11 @@ EXT_API int sfile_requestbuffer(File_t *dev, enum buf_type_e t, ...)
 		break;
 		case buf_type_memory_master:
 		{
+			if (!dev->buffers || dev->nbuffers == 0)
+			{
+				ret = -1;
+				break;
+			}
 			int *ntargets = va_arg(ap, int *);
 			void ***targets = va_arg(ap, void ***);
 			size_t *size = va_arg(ap, size_t *);
@@ -278,15 +313,37 @@ EXT_API int sfile_requestbuffer(File_t *dev, enum buf_type_e t, ...)
 			int ntargets = va_arg(ap, int);
 			int *targets = va_arg(ap, int *);
 			size_t size = va_arg(ap, size_t);
+			off_t *offsets = va_arg(ap, off_t *);
 			FrameBuffer_t *buffers = NULL;
 			buffers = calloc(ntargets, sizeof(FrameBuffer_t));
-			for (int i = 0; i < ntargets; i++)
+			int nmapped = 0;
+			for (int i = 0; i < ntargets; i++, nmapped++)
 			{
 				buffers[i].dma_buf = targets[i];
+				buffers[i].map_offset = offsets ? offsets[i] : 0;
 				buffers[i].size = size;
+				void *mapped = sdmabuf_map(targets[i], buffers[i].map_offset + size,
+					dev->type == device_input);
+				if (mapped == SDMABUF_FAILED)
+				{
+					err("sfile: impossible to map the buffer %d %m", i);
+					ret = -1;
+					break;
+				}
+				buffers[i].map_size = size;
+				buffers[i].mem = (char *)mapped + buffers[i].map_offset;
 				if (i < (ntargets - 1))
 					buffers[i].next = &buffers[i + 1];
 			}
+			if (ret < 0)
+			{
+				for (int i = 0; i < nmapped; i++)
+					sdmabuf_unmap((char *)buffers[i].mem - buffers[i].map_offset,
+						buffers[i].map_offset + buffers[i].map_size);
+				free(buffers);
+				break;
+			}
+			_sfile_freebuffers(dev);
 			dev->buffers = buffers;
 			dev->nbuffers = ntargets;
 			if (!dev->outmem && dev->config->convert)
@@ -304,7 +361,7 @@ EXT_API int sfile_requestbuffer(File_t *dev, enum buf_type_e t, ...)
 		break;
 		case buf_type_dmabuf_master:
 		{
-			if (dev->buffers[0].dma_buf == -1)
+			if (!dev->buffers || dev->nbuffers == 0 || dev->buffers[0].dma_buf == -1)
 			{
 				ret = -1;
 				break;
@@ -361,7 +418,10 @@ EXT_API int sfile_fd(File_t *dev, int writer)
 
 EXT_API int sfile_start(File_t *dev)
 {
-	dev->lastbufferid = 0;
+	dev->fifo = NULL;
+	int ret = dev->ops->connect(dev->ctx);
+	if (ret < 0)
+		return ret;
 	if (dev->type == device_input)
 	{
 		dbg("sfile: start buffers enqueuing");
@@ -371,7 +431,7 @@ EXT_API int sfile_start(File_t *dev)
 				return -1;
 		}
 	}
-	return dev->ops->connect(dev->ctx);
+	return 0;
 }
 
 EXT_API int sfile_stop(File_t *dev)
@@ -382,18 +442,19 @@ EXT_API int sfile_stop(File_t *dev)
 
 EXT_API int sfile_dequeue(File_t *dev, void **mem, size_t *bytesused, int *flags)
 {
-	int ret = dev->lastbufferid;
-	FrameBuffer_t *buffer = &dev->buffers[dev->lastbufferid];
-	if (buffer->state != queued)
+	FrameBuffer_t *buffer = dev->fifo;
+	if (buffer == NULL || buffer->state != queued)
 	{
 		errno = EAGAIN;
 		return -1;
 	}
-	if (dev->type == device_input && dev->config->parent.fps)
+	int ret = buffer - dev->buffers;
+	int fps = (int)dev->config->parent.fps;
+	if (dev->type == device_input && fps != 0)
 	{
-		useconds_t usec = -dev->config->parent.fps * 1000000;
-		if (dev->config->parent.fps > 0)
-			usec = 1000000 / dev->config->parent.fps;
+		useconds_t usec = -fps * 1000000;
+		if (fps > 0)
+			usec = 1000000 / fps;
 		usleep(usec);
 	}
 		dev->frames++;
@@ -411,20 +472,27 @@ EXT_API int sfile_dequeue(File_t *dev, void **mem, size_t *bytesused, int *flags
 		*mem = buffer->mem;
 	if (flags)
 		*flags = buffer->flags;
-	dev->lastbufferid++;
-	dev->lastbufferid %= dev->nbuffers;
+	dev->fifo = buffer->next;
+	buffer->next = NULL;
 	buffer->state = dequeued;
 	return ret;
 }
 
 EXT_API int sfile_queue(File_t *dev, int index, void *mem, size_t bytesused, int flags)
 {
-	if (index > dev->nbuffers)
+	if (index < 0 || index >= dev->nbuffers)
 	{
 		err("sfile: unkown %d buffer index to queue", index);
 		return -1;
 	}
 	FrameBuffer_t *buffer = &dev->buffers[index];
+	if (buffer->state == queued)
+	{
+		/// already into the fifo: queuing it again would loop the list
+		err("sfile: buffer %d already queued", index);
+		errno = EAGAIN;
+		return -1;
+	}
 	if (bytesused == 0)
 		bytesused = buffer->size;
 	if (bytesused > buffer->size)
@@ -435,10 +503,9 @@ EXT_API int sfile_queue(File_t *dev, int index, void *mem, size_t bytesused, int
 	{
 		if (buffer->dma_buf > 0)
 		{
-			struct dma_buf_sync sync = { 0 };
-			sync.flags = DMA_BUF_SYNC_READ | DMA_BUF_SYNC_START;
-			ioctl(buffer->dma_buf, DMA_BUF_IOCTL_SYNC, sync);
-			mem = mmap(NULL, buffer->size, PROT_READ, MAP_SHARED, buffer->dma_buf, 0 );
+			if (sdmabuf_sync(buffer->dma_buf, 1) < 0)
+				warn("sfile: dmabuf sync start error %m");
+			mem = buffer->mem;
 		}
 		if (mem == NULL)
 			mem = buffer->mem;
@@ -454,13 +521,8 @@ EXT_API int sfile_queue(File_t *dev, int index, void *mem, size_t bytesused, int
 			ret = dev->ops->send(dev->ctx, dev->header, dev->headerlen, Proto_More);
 		if (ret >= 0)
 			ret = dev->ops->send(dev->ctx, sendmem, sendlen, 0);
-		if (buffer->dma_buf > 0)
-		{
-			struct dma_buf_sync sync = { 0 };
-			munmap(mem, buffer->size);
-			sync.flags = DMA_BUF_SYNC_READ | DMA_BUF_SYNC_END;
-			ioctl(buffer->dma_buf, DMA_BUF_IOCTL_SYNC, sync);
-		}
+		if (buffer->dma_buf > 0 && sdmabuf_sync(buffer->dma_buf, 0) < 0)
+			warn("sfile: dmabuf sync end error %m");
 		if (ret < 0)
 		{
 			err("sfile: write to file \"%s\" error: %m", dev->path);
@@ -470,7 +532,8 @@ EXT_API int sfile_queue(File_t *dev, int index, void *mem, size_t bytesused, int
 	}
 	else if (dev->type == device_input)
 	{
-		void *readmem = dev->convert ? dev->outmem : buffer->mem;
+		void *mem = buffer->mem;
+		void *readmem = dev->convert ? dev->outmem : mem;
 		size_t readsize = dev->convert ? dev->outsize : bytesused;
 		if (buffer->dma_buf > 0)
 		{
@@ -479,7 +542,7 @@ EXT_API int sfile_queue(File_t *dev, int index, void *mem, size_t bytesused, int
 		ssize_t ret = dev->ops->recv(dev->ctx, readmem, readsize, 0);
 		if (ret > 0 && dev->convert)
 		{
-			ret = dev->convert->ops.convert(dev->convert_ctx, dev->outmem, buffer->mem, ret, ret);
+			ret = dev->convert->ops.convert(dev->convert_ctx, dev->outmem, mem, ret, ret);
 		}
 		if (buffer->dma_buf > 0)
 			sdmabuf_sync(buffer->dma_buf, 0);
@@ -492,6 +555,15 @@ EXT_API int sfile_queue(File_t *dev, int index, void *mem, size_t bytesused, int
 	}
 	buffer->flags = flags;
 	buffer->state = queued;
+	buffer->next = NULL;
+	if (dev->fifo == NULL)
+		dev->fifo = buffer;
+	else
+	{
+		FrameBuffer_t *last = dev->fifo;
+		while (last->next) last = last->next;
+		last->next = buffer;
+	}
 	return 0;
 }
 
@@ -502,8 +574,7 @@ EXT_API void sfile_destroy(File_t *dev)
 		dev->convert->ops.destroy(dev->convert_ctx);
 	if (dev->outmem)
 		free(dev->outmem);
-	if (dev->nbuffers > 0)
-		free(dev->buffers);
+	_sfile_freebuffers(dev);
 	sconfig_finalproto(&dev->config->protoconf);
 	if (dev->config)
 		free(dev->config);
@@ -596,12 +667,15 @@ DeviceConf_t * sfile_createconfig(const char *name)
 {
 	FileConfig_t *devconfig = NULL;
 
-	/// this is possible if name variable exits when "create" is called
 	devconfig = calloc(1, sizeof(FileConfig_t));
+	devconfig->parent.fps = -1;
 	sconfig_initproto(&devconfig->protoconf, name);
 #ifdef HAVE_JANSSON
 	devconfig->parent.ops.loadconfiguration = sfile_loadjsonconfiguration;
 #endif
+	const char *fps = sconfig_option(name, "fps");
+	if (fps)
+		devconfig->parent.fps = sconfig_intoption(fps);
 	return (DeviceConf_t *)devconfig;
 }
 

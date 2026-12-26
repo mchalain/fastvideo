@@ -1,6 +1,8 @@
 #include <stdlib.h>
+#include <string.h>
 #include <unistd.h>
 #include <errno.h>
+#include <poll.h>
 
 #include <sys/types.h>
 #include <sys/socket.h>
@@ -22,6 +24,12 @@
 #define IP_HEADER_LENGTH 20
 #define UDP_HEADER_LENGTH 8
 
+#define PROTO_UDP_SEND_RETRY_MAX 10
+#define PROTO_UDP_SEND_RETRY_DELAY_MS 10
+#define PROTO_UDP_MULTICAST_TTL 3
+/// the stream is never sent back to the local host
+#define PROTO_UDP_MULTICAST_LOOP 0
+
 #ifdef IPV6
 static const char default_addr[] = "FF02::1:FF00:56";
 #else
@@ -37,18 +45,87 @@ struct Proto_UDP_s
 	size_t mtu;
 };
 
-static int proto_bindinterface(int sock, int family, unsigned long longaddress, char *interface)
+static int proto_ismulticast(const struct sockaddr *addr)
+{
+	if (addr->sa_family == AF_INET)
+		return IN_MULTICAST(ntohl(((const struct sockaddr_in *)addr)->sin_addr.s_addr));
+	if (addr->sa_family == AF_INET6)
+		return IN6_IS_ADDR_MULTICAST(&((const struct sockaddr_in6 *)addr)->sin6_addr);
+	return 0;
+}
+
+static int proto_isbroadcast(const struct sockaddr *addr)
+{
+	if (addr->sa_family == AF_INET)
+		return ntohl(((const struct sockaddr_in *)addr)->sin_addr.s_addr) > 0xff000000;
+	return 0;
+}
+
+static int proto_setmulticast(int sock, struct ifaddrs *ifa, struct sockaddr *dest)
+{
+	int status;
+	unsigned int ifindex = if_nametoindex(ifa->ifa_name);
+	if (dest->sa_family == AF_INET)
+	{
+		// Set the outgoing interface to the selected one
+		struct ip_mreqn mreq = {0};
+		mreq.imr_address = ((struct sockaddr_in *)ifa->ifa_addr)->sin_addr;
+		mreq.imr_ifindex = ifindex;
+		status = setsockopt(sock, IPPROTO_IP, IP_MULTICAST_IF, &mreq, sizeof(mreq));
+		if (status != 0)
+			warn("udp: not allowed to change interface %m");
+
+		// default TTL is 1
+		unsigned char ttl = PROTO_UDP_MULTICAST_TTL;
+		status = setsockopt(sock, IPPROTO_IP, IP_MULTICAST_TTL, &ttl, sizeof(ttl));
+		if (status != 0)
+			warn("udp: not allowed to set TTL %m");
+
+		unsigned char value = PROTO_UDP_MULTICAST_LOOP;
+		status = setsockopt(sock, IPPROTO_IP, IP_MULTICAST_LOOP, &value, sizeof(value));
+		if (status != 0)
+			warn("udp: not allowed to set loop on data sending %m");
+	}
+	else
+	{
+		status = setsockopt(sock, IPPROTO_IPV6, IPV6_MULTICAST_IF, &ifindex, sizeof(ifindex));
+		if (status != 0)
+			warn("udp: not allowed to change interface %m");
+
+		int hops = PROTO_UDP_MULTICAST_TTL;
+		status = setsockopt(sock, IPPROTO_IPV6, IPV6_MULTICAST_HOPS, &hops, sizeof(hops));
+		if (status != 0)
+			warn("udp: not allowed to set hops %m");
+
+		unsigned int value = PROTO_UDP_MULTICAST_LOOP;
+		status = setsockopt(sock, IPPROTO_IPV6, IPV6_MULTICAST_LOOP, &value, sizeof(value));
+		if (status != 0)
+			warn("udp: not allowed to set loop on data sending %m");
+
+		// a link-local group is only reachable through an interface
+		struct sockaddr_in6 *dest6 = (struct sockaddr_in6 *)dest;
+		if (IN6_IS_ADDR_MC_LINKLOCAL(&dest6->sin6_addr) && dest6->sin6_scope_id == 0)
+			dest6->sin6_scope_id = ifindex;
+	}
+	warn("udp: multicast address on %s", ifa->ifa_name);
+	return 0;
+}
+
+static int proto_bindinterface(int sock, Proto_Config_t *config, struct sockaddr *dest)
 {
 	int status = -1;
-	struct sockaddr* saddr = NULL;
-	socklen_t saddrlen = 0;
-	struct ifaddrs *ifa_list;
+	int family = dest->sa_family;
+	int multicast = proto_ismulticast(dest);
+	struct ifaddrs *ifa_list = NULL;
 	struct ifaddrs *ifa_main = NULL;
 	while (status == -1)
 	{
-		int ret = -1;
-		ret = getifaddrs(&ifa_list);
-		if (ret == 0)
+		struct sockaddr* saddr = NULL;
+		socklen_t saddrlen = 0;
+		if (ifa_list)
+			freeifaddrs(ifa_list);
+		ifa_list = NULL;
+		if (getifaddrs(&ifa_list) == 0)
 		{
 			for (ifa_main = ifa_list; ifa_main != NULL; ifa_main = ifa_main->ifa_next)
 			{
@@ -56,31 +133,23 @@ static int proto_bindinterface(int sock, int family, unsigned long longaddress, 
 					continue;
 				if (ifa_main->ifa_addr->sa_family != family)
 					continue;
-				if (interface && strcmp(ifa_main->ifa_name, interface))
+				if (config->interface && strcmp(ifa_main->ifa_name, config->interface))
 					continue;
 				if ((ifa_main->ifa_flags & IFF_UP) == 0)
 					continue;
 				if (ifa_main->ifa_flags & IFF_LOOPBACK)
 					continue;
-				if ((IN_MULTICAST(htonl(longaddress)) ||
-					(family == AF_INET6 && htonl(longaddress) == 0xff020000)) &&
-					!(ifa_main->ifa_flags & IFF_MULTICAST))
+				if (multicast && !(ifa_main->ifa_flags & IFF_MULTICAST))
 				{
 					err("udp: %s udp multicast not supported", ifa_main->ifa_name);
 					continue;
 				}
-				family = ifa_main->ifa_addr->sa_family;
 				saddr = ifa_main->ifa_addr;
-				saddrlen = ifa_main->ifa_addr->sa_family == AF_INET?
-					sizeof(struct sockaddr_in) :
-					sizeof(struct sockaddr_in6);
+				saddrlen = (family == AF_INET)? sizeof(struct sockaddr_in) :
+						sizeof(struct sockaddr_in6);
 
 				char host[NI_MAXHOST];
-				getnameinfo(ifa_main->ifa_addr,
-				   (family == AF_INET) ? sizeof(struct sockaddr_in) :
-										 sizeof(struct sockaddr_in6),
-				   host, NI_MAXHOST,
-				   NULL, 0, NI_NUMERICHOST);
+				getnameinfo(saddr, saddrlen, host, NI_MAXHOST, NULL, 0, NI_NUMERICHOST);
 				dbg("udp: interface %s %s %s %d", ifa_main->ifa_name, family == AF_INET?"IPv4": family == AF_INET6?"IPv6":"???", host, sock);
 				break;
 			}
@@ -90,50 +159,30 @@ static int proto_bindinterface(int sock, int family, unsigned long longaddress, 
 			status = bind(sock, saddr, saddrlen);
 		if (status)
 		{
-			err("udp: search interface");
+			err("udp: search interface %s", config->interface? config->interface: "");
 			sleep(1);
 		}
 	}
-	if (status || !ifa_main)
-		return status;
 
-	// check if the address is for multicast diffusion
-	if (IN_MULTICAST(htonl(longaddress)) ||
-		(family == AF_INET6 && htonl(longaddress) == 0xff020000))
-	{
-		// Set the outgoing interface to DEFAULT
-		status = setsockopt(sock, IPPROTO_IP, IP_MULTICAST_IF, saddr, saddrlen);
-		if (status != 0)
-			warn("udp: not allowed to change interface");
-
-		unsigned char ttl = 3;
-		// Set multicast packet TTL to 3; default TTL is 1
-		status = setsockopt(sock, IPPROTO_IP, IP_MULTICAST_TTL, &ttl,
-						sizeof(unsigned char));
-		if (status != 0)
-			warn("udp: not allowed to set TTL");
-
-		unsigned char one = 1;
-		// send multicast traffic to myself too
-		status = setsockopt(sock, IPPROTO_IP, IP_MULTICAST_LOOP, &one,
-						sizeof(unsigned char));
-		if (status != 0)
-			warn("udp: not allowed to make a loop on data sending");
-		warn("udp: multicast address");
-	}
-	else if (htonl(longaddress) > 0xff000000)
+	if (multicast)
+		status = proto_setmulticast(sock, ifa_main, dest);
+	else if (proto_isbroadcast(dest))
 	{
 		if (!(ifa_main->ifa_flags & IFF_BROADCAST))
 		{
 			err("udp: udp broadcast interface not supported");
-			return -1;
+			status = -1;
 		}
-		status = setsockopt(sock, SOL_SOCKET, SO_BROADCAST, (void *)&(int){ 1 }, sizeof(int));
-		if (status == -1)
-			err("udp: udp broadcast error %m");
+		else
+		{
+			status = setsockopt(sock, SOL_SOCKET, SO_BROADCAST, (void *)&(int){ 1 }, sizeof(int));
+			if (status == -1)
+				err("udp: udp broadcast error %m");
+		}
 	}
 	else
 		status = 0;
+	freeifaddrs(ifa_list);
 	return status;
 }
 
@@ -164,18 +213,16 @@ static void *proto_create(Proto_Config_t *config, ImageDefinition_t *definition)
 		hints.ai_addrlen = sizeof(saddr_in);
 		rp = &hints;
 	}
-	unsigned long longaddress = 0;
-	if (rp->ai_family == AF_INET)
-	{
-		longaddress = ((struct sockaddr_in *)rp->ai_addr)->sin_addr.s_addr;
-		((struct sockaddr_in *)rp->ai_addr)->sin_port = htons(config->port);
-	}
+	struct sockaddr_storage dest_addr = {0};
+	socklen_t dest_size = rp->ai_addrlen;
+	memcpy(&dest_addr, rp->ai_addr, dest_size);
+	if (result)
+		freeaddrinfo(result);
+	if (dest_addr.ss_family == AF_INET)
+		((struct sockaddr_in *)&dest_addr)->sin_port = htons(config->port);
 	else
-	{
-		longaddress = ((struct sockaddr_in6 *)rp->ai_addr)->sin6_addr.s6_addr32[0];
-		((struct sockaddr_in6 *)rp->ai_addr)->sin6_port = htons(config->port);
-	}
-	family = rp->ai_family;
+		((struct sockaddr_in6 *)&dest_addr)->sin6_port = htons(config->port);
+	family = dest_addr.ss_family;
 
 	sock = socket(family, SOCK_DGRAM, IPPROTO_UDP);
 	if (sock < 0)
@@ -189,7 +236,7 @@ static void *proto_create(Proto_Config_t *config, ImageDefinition_t *definition)
 < 0)
 			warn("udp: setsockopt(SO_REUSEPORT) failed");
 #endif
-	int status = proto_bindinterface(sock, family, longaddress, config->interface);
+	int status = proto_bindinterface(sock, config, (struct sockaddr *)&dest_addr);
 
 	if (status)
 	{
@@ -212,10 +259,8 @@ static void *proto_create(Proto_Config_t *config, ImageDefinition_t *definition)
 	Proto_UDP_t *proto = calloc(1, sizeof(*proto));
 	proto->mtu = mtu - IP_HEADER_LENGTH - UDP_HEADER_LENGTH; /// size of udp/ip header
 	proto->serverfd = sock;
-	proto->dest_size = rp->ai_addrlen;
-	memcpy(&proto->dest_addr, rp->ai_addr, rp->ai_addrlen);
-	if (result)
-		freeaddrinfo(result);
+	proto->dest_size = dest_size;
+	memcpy(&proto->dest_addr, &dest_addr, dest_size);
 
 	return proto;
 }
@@ -232,14 +277,19 @@ static ssize_t proto_send(void *arg, const void *buf, size_t len, Proto_Flags_t 
 {
 	Proto_UDP_t *proto = (Proto_UDP_t *)arg;
 	ssize_t ret = -1;
-	errno = EAGAIN;
 	if (len == 0)
 		warn("udp: send empty packet");
 	int flags = MSG_NOSIGNAL;
 	if (pflags & Proto_More)
 		flags |= MSG_MORE;
-	while (ret == -1 && errno == EAGAIN)
+	ret = sendto(proto->serverfd, buf, len, flags,
+				(struct sockaddr *)&proto->dest_addr, proto->dest_size);
+	/// the socket is non blocking, wait available space few ms
+	for (int retry = 0; ret == -1 && (errno == EAGAIN || errno == EWOULDBLOCK) &&
+			retry < PROTO_UDP_SEND_RETRY_MAX; retry++)
 	{
+		struct pollfd pfd = { .fd = proto->serverfd, .events = POLLOUT };
+		poll(&pfd, 1, PROTO_UDP_SEND_RETRY_DELAY_MS);
 		ret = sendto(proto->serverfd, buf, len, flags,
 					(struct sockaddr *)&proto->dest_addr, proto->dest_size);
 	}
@@ -284,18 +334,9 @@ static ssize_t proto_recv(void *arg, void *buf, size_t len, Proto_Flags_t flags)
 
 static void proto_flush(void *arg)
 {
-#if 0
-	Proto_UDP_t *proto = (Proto_UDP_t *)arg;
-#endif
 #ifdef UDP_CORK
 	int value = 0;
 	setsockopt(proto->serverfd, IPPROTO_UDP, UDP_CORK, &value, sizeof(value));
-#endif
-#if 0
-	/// wireshark shows null udp packet in the stream, but it does't come from here ???
-	proto_send(proto, NULL, 0, 0);
-#endif
-#ifdef UDP_CORK
 	int value = 1;
 	setsockopt(dev->serverfd, IPPROTO_UDP, UDP_CORK, &value, sizeof(value));
 #endif

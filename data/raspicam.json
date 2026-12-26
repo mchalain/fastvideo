@@ -513,5 +513,18 @@
     "path": "/tmp/nms.fifo",
     "end": true,
     "proto": "fifo"
+  },
+  {
+    "name": ["tnt-r1"],
+    "type": "dvb",
+    "subtype": "DVB_T",
+    "device": "/dev/dvb/adapter0/demux0",
+    "controls": {
+      "delivery-system": "DVB-T",
+      "frequency": 0,
+      "bandwidth": 8000000,
+      "pid": 8192
+    },
+    "end": true
   }
 ]

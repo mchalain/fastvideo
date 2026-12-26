@@ -1,11 +1,16 @@
 #include <stdint.h>
 #include <inttypes.h>
+#include <unistd.h>
 
 #include <GLES2/gl2.h>
 #include <GLES2/gl2ext.h>
 
 #include "segl.h"
 #include "log.h"
+
+#ifndef DRM_FORMAT_MOD_INVALID
+#define DRM_FORMAT_MOD_INVALID 0x00ffffffffffffffULL
+#endif
 
 #define EXPORT_RENDER 0
 
@@ -122,6 +127,14 @@ static void *_egl_export_create(EGL_t *dev, EGLDisplay eglDisplay, EGLContext eg
 	GLProgram_t *prog = segl_program(ctx->egl);
 	const EGLProg_ops_t *engine = segl_engine(ctx->egl);
 	ctx->out = engine->buffer.create(prog, "export", "out");
+	if (ctx->out == NULL)
+	{
+		err("segl: imagemesa output buffer error");
+		free(ctx);
+		return NULL;
+	}
+	if (engine->setoutput == NULL)
+		warn("segl: imagemesa shares one image between the buffers with engine %s", engine->name);
 #endif
 	return ctx;
 }
@@ -132,12 +145,74 @@ static GL_Buffer_t *_egl_export_out(void *arg)
 	return ctx->out;
 }
 
+static EGLImage _egl_export_image(EGLExportImageMesa_t *ctx, GL_Buffer_t *glbuffer)
+{
+	const EGLProg_ops_t *engine = segl_engine(ctx->egl);
+	GLuint fbo = 0;
+	if (glbuffer && engine->buffer.framebuffer)
+		fbo = engine->buffer.framebuffer(glbuffer);
+	if (fbo == 0)
+	{
+		err("segl: imagemesa needs the output framebuffer, not available with engine %s", engine->name);
+		return EGL_NO_IMAGE;
+	}
+
+	GLint binding = 0;
+	GLint type = GL_NONE;
+	GLint name = 0;
+	glGetIntegerv(GL_FRAMEBUFFER_BINDING, &binding);
+	glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+	glGetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+			GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE, &type);
+	if (type != GL_NONE)
+		glGetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+				GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME, &name);
+	glBindFramebuffer(GL_FRAMEBUFFER, binding);
+
+	EGLenum target;
+	switch (type)
+	{
+	/// GLES2 attaches only 2D textures (or a face of cube map, never used here)
+	case GL_TEXTURE:
+		target = EGL_GL_TEXTURE_2D_KHR;
+	break;
+	case GL_RENDERBUFFER:
+		target = EGL_GL_RENDERBUFFER_KHR;
+	break;
+	default:
+		err("segl: imagemesa framebuffer %u without color attachment", fbo);
+		return EGL_NO_IMAGE;
+	}
+
+	const EGLint attributes[] = {
+		EGL_IMAGE_PRESERVED_KHR, EGL_TRUE,
+		EGL_NONE,
+	};
+	EGLImage image = eglCreateImageKHR(ctx->egldisplay, ctx->eglcontext,
+			target, (EGLClientBuffer)(uintptr_t)name, attributes);
+	if (image == EGL_NO_IMAGE)
+		err("segl: imagemesa image of %s %d error %#x",
+			(type == GL_TEXTURE)? "texture" : "renderbuffer", name, eglGetError());
+	return image;
+}
+
 static int _egl_export_setbuffer(void *arg, GLBuffer_t *buffer)
 {
 	EGLExportImageMesa_t *ctx = (EGLExportImageMesa_t *)arg;
-
 	const EGLProg_ops_t *engine = segl_engine(ctx->egl);
-	EGLImage image = engine->buffer.getimage(ctx->out, ctx->egldisplay, ctx->eglcontext);
+
+	GL_Buffer_t *glbuffer = ctx->out;
+	if (engine->setoutput)
+	{
+		glbuffer = engine->buffer.create(segl_program(ctx->egl), "export", "out");
+		if (glbuffer == NULL)
+		{
+			err("segl: imagemesa buffer %d error", buffer->id);
+			return -1;
+		}
+		buffer->private = glbuffer;
+	}
+	EGLImage image = _egl_export_image(ctx, glbuffer);
 	if (image == EGL_NO_IMAGE)
 		return -1;
 
@@ -154,35 +229,59 @@ static int _egl_export_setbuffer(void *arg, GLBuffer_t *buffer)
 	{
 		eglExportDMABUFImageMESA(ctx->egldisplay, image, &dma_buf[0], &stride[0], &offset[0]);
 	}
-//	if (stride[0] != dev->buffers[id].size / dev->config->parent.height)
-//		err("segl: exported format not aligned");
 	if (ctx->config->parent.fourcc && ctx->config->parent.fourcc != fourcc)
 	{
-		err("segl: requests %.4s, obtains %.4s", (char *)&ctx->config->parent.fourcc, (char *)&fourcc);
-		return -1;
+		uint32_t orig = 0;
+		while ((fourcc = fastvideo_fourccmatching(fourcc, &orig)) && ctx->config->parent.fourcc != fourcc)
+		if (fourcc == 0)
+		{
+			err("segl: requests %.4s, obtains %.4s", (char *)&ctx->config->parent.fourcc, (char *)&fourcc);
+			return -1;
+		}
 	}
 
-	dbg("segl: export format modifier %.4s, %#"PRIx64"", (char *)&fourcc, modifiers[0]);
-	for (int i = 0; i < 4; i++)
-	{
-		if (modifiers[i] == ctx->config->parent.modifiers)
-		{
-			buffer->modifiers = modifiers[i];
-			break;
-		}
-		err("segl: format modifier present but not set (%"PRId64"/%"PRId64")", modifiers[i], ctx->config->parent.modifiers);
-	}
 	eglDestroyImageKHR(ctx->egldisplay, image);
+	uint64_t modifier = modifiers[0];
+	dbg("segl: export format modifier %.4s, %#"PRIx64"", (char *)&fourcc, modifier);
+	if (modifier == DRM_FORMAT_MOD_INVALID)
+	{
+		warn("segl: export format modifier unknown");
+		modifier = ctx->config->parent.modifiers;
+	}
+	if (ctx->config->parent.modifiers && modifier != ctx->config->parent.modifiers)
+	{
+		err("segl: export format modifier %#"PRIx64" differs from configuration %#"PRIx64"",
+			modifier, ctx->config->parent.modifiers);
+		for (int j = 0; j < numplanes && j < 5; j++)
+			if (dma_buf[j] > 0)
+				close(dma_buf[j]);
+		return -1;
+	}
+	buffer->modifiers = modifier;
 
 	uint32_t size = stride[0] * ctx->config->parent.height;
 	if (!buffer->size)
 		buffer->size = size;
 	if (buffer->size != size)
-		err("segl: export image size different");
+		err("segl: export image size different %u instead of %u (pitch %d x %u lines, %u bytes per pixel)",
+			size, buffer->size, stride[0], ctx->config->parent.height, buffer->pitch);
 	buffer->pitch = stride[0];
 	buffer->dma_fd = dma_buf[0];
 	buffer->offset = offset[0];
 	buffer->fourcc = fourcc;
+	return 0;
+}
+
+static int _egl_export_submit(void *arg, GLBuffer_t *buffer)
+{
+	EGLExportImageMesa_t *ctx = (EGLExportImageMesa_t *)arg;
+	const EGLProg_ops_t *engine = segl_engine(ctx->egl);
+	if (engine->setoutput == NULL)
+		return 0;
+	GL_Buffer_t *glbuffer = ctx->out;
+	if (buffer && buffer->private)
+		glbuffer = buffer->private;
+	engine->setoutput(segl_program(ctx->egl), glbuffer);
 	return 0;
 }
 
@@ -205,8 +304,9 @@ static void _egl_export_destroy(void *arg)
 {
 	EGLExportImageMesa_t *ctx = (EGLExportImageMesa_t *)arg;
 	const EGLProg_ops_t *engine = segl_engine(ctx->egl);
-	engine->buffer.destroy(ctx->out);
-	free(arg);
+	if (ctx->out)
+		engine->buffer.destroy(ctx->out);
+	free(ctx);
 }
 
 EGLExport_t export_imagemesa =
@@ -216,6 +316,7 @@ EGLExport_t export_imagemesa =
 	.out = _egl_export_out,
 	.fd = _egl_export_fd,
 	.setbuffer = _egl_export_setbuffer,
+	.submit = _egl_export_submit,
 	.releasebuffer = _egl_export_releasebuffer,
 	.flush = _egl_export_flush,
 	.destroy = _egl_export_destroy,

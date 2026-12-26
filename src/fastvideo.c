@@ -11,12 +11,6 @@
 #include "fastvideo.h"
 #include "log.h"
 #include "daemonize.h"
-#include "sv4l2.h"
-#include "spassthrough.h"
-#include "sdrm.h"
-#include "segl.h"
-#include "sfile.h"
-#include "sdvb.h"
 #include "sconfig.h"
 
 #define MODE_DAEMONIZE 0x01
@@ -229,9 +223,11 @@ int main_loop(FastVideoList_t *pipes)
 				fd = pipe->output->ops->eventfd(pipe->output->dev, 2);
 				if (fd > 0)
 					FD_SET(fd, &rfds);
+				maxfd = (fd > maxfd)?fd:maxfd;
 				fd = pipe->output->ops->eventfd(pipe->output->dev, 1);
 				if (fd > 0)
 					FD_SET(fd, &wfds);
+				maxfd = (fd > maxfd)?fd:maxfd;
 			}
 			if (pipe->input->ops->eventfd)
 			{
@@ -239,9 +235,11 @@ int main_loop(FastVideoList_t *pipes)
 				fd = pipe->input->ops->eventfd(pipe->input->dev, 0);
 				if (fd > 0)
 					FD_SET(fd, &rfds);
+				maxfd = (fd > maxfd)?fd:maxfd;
 				fd = pipe->input->ops->eventfd(pipe->input->dev, 1);
 				if (fd > 0)
 					FD_SET(fd, &wfds);
+				maxfd = (fd > maxfd)?fd:maxfd;
 			}
 		}
 		if (timerfd > 0)
@@ -433,8 +431,6 @@ int main(int argc, char * const argv[])
 	const char *libraries[MAX_LIBRARIES];
 	int nlibraries = 0;
 
-	fastvideodevice_ops_append(&spassthrough_ops);
-
 	opterr = 0;
 	int opt;
 	do
@@ -519,6 +515,7 @@ int main(int argc, char * const argv[])
 			pipe != NULL; pipe = fastvideolist_next(pipes))
 	{
 		int *dma_bufs = {0};
+		off_t *offsets = {0};
 		size_t size = 0;
 		int nbbufs = 0;
 		FastVideoDevice_t *input = pipe->input;
@@ -555,13 +552,13 @@ int main(int argc, char * const argv[])
 		{
 			enum buf_type_e buf_type = device_list[i].buf_type;
 			FastVideoDevice_t *master = device_list[i].master;
-			if (master->ops->requestbuffer(master->dev, buf_type | buf_type_master, &nbbufs, &dma_bufs, &size, NULL) < 0)
+			if (master->ops->requestbuffer(master->dev, buf_type | buf_type_master, &nbbufs, &dma_bufs, &size, &offsets, NULL) < 0)
 			{
 				err("%s buffer type(%d) not allowed", master->config->name, buf_type);
 				continue;
 			}
 			FastVideoDevice_t *slave = device_list[i].slave;
-			if (slave->ops->requestbuffer(slave->dev, buf_type, nbbufs, dma_bufs, size, NULL) < 0)
+			if (slave->ops->requestbuffer(slave->dev, buf_type, nbbufs, dma_bufs, size, offsets, NULL) < 0)
 			{
 				err("%s buffer type(%d) not linked", slave->config->name, buf_type);
 				continue;

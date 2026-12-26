@@ -38,6 +38,23 @@
 		"vertex": "simplevertex.glsl",
 		"fragment": "simplefragment.glsl"
 	},{
+		"name": "binarization",
+		"disable": true,
+		"vertex": "simplevertex.glsl",
+		"fragment": "binarization.glsl",
+		"controls": [{
+			"name": "vRadius",
+			"type": "float",
+			"value": 3.0,
+			"end": true
+		},{
+			"name": "vBias",
+			"type": "float",
+			"value": 0.03,
+			"end": true
+		}],
+		"end": true
+	},{
 		"name": "textureprint",
 		"disable": true,
 		"vertex": "simplevertex.glsl",
@@ -49,34 +66,9 @@
 			"end": true
 		}],
 		"end": true
-	}],
-	"end":true
-},{
-	"name":"shadertoy",
-	"type":"gpu",
-	"native":["x11","wayland","drm","offscreen"],
-	"transfer": {
-		"fourcc": "XB24",
-		"export": "imagemesa",
-		"end":true
-	},
-	"programs": [{
-		"name": "Empty",
-		"disable": true,
-		"vertex": "ShaderToy/vertex.glsl",
-		"fragment": ["ShaderToy/fragment.glsl","ShaderToy/Image.glsl"],
-		"controls": [{
-			"name": "iTime",
-			"type": "func",
-			"value": "time"
-		},{
-			"name": "fFrame",
-			"type": "func",
-			"value": "frames"
-		}]
 	},{
-		"name": "Funny",
-		"disable": false,
+		"name": "shadertoy-funny",
+		"disable": true,
 		"vertex": "ShaderToy/vertex.glsl",
 		"fragment": ["ShaderToy/fragment.glsl","ShaderToy/Funny.glsl"],
 		"controls": [{

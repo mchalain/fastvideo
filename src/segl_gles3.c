@@ -44,6 +44,8 @@ struct GLProgram_s
 	GLuint fbo;
 	uint32_t width;
 	uint32_t height;
+	EGLint outwidth;
+	EGLint outheight;
 	uint32_t fourcc;
 	GLProgram_Uniform_t *controls;
 };
@@ -439,6 +441,13 @@ static GL_Buffer_t *glprog_outtexture(GLProgram_t *program, const char *name)
 }
 #endif
 
+static void glprog_setoutput(GLProgram_t *program, GL_Buffer_t *out)
+{
+	while (program->next)
+		program = program->next;
+	program->out = out;
+}
+
 static int glprog_setup(GLProgram_t *program, GL_Buffer_t *out)
 {
 #if GLES3_MULTIPROGRAMS
@@ -461,8 +470,71 @@ static int glprog_setup(GLProgram_t *program, GL_Buffer_t *out)
 	return 0;
 }
 
+static void _glprog_surfacesize(GLProgram_t *program)
+{
+	EGLDisplay display = eglGetCurrentDisplay();
+	EGLSurface surface = eglGetCurrentSurface(EGL_DRAW);
+	if (surface == EGL_NO_SURFACE ||
+		!eglQuerySurface(display, surface, EGL_WIDTH, &program->outwidth) ||
+		!eglQuerySurface(display, surface, EGL_HEIGHT, &program->outheight) ||
+		program->outwidth <= 0 || program->outheight <= 0)
+	{
+		program->outwidth = program->width;
+		program->outheight = program->height;
+	}
+	dbg("segl: %s draws into %dx%d", program->config?program->config->name:"", program->outwidth, program->outheight);
+}
+
+static GL_Buffer_t *_glbuffer_createout(GLProgram_t *program, const char *name)
+{
+	GLenum textype = GL_TEXTURE_2D;
+	GLuint fbo = 0;
+	GLuint texture = 0;
+
+	glGetError();
+	glGenFramebuffers(1, &fbo);
+	glGenTextures(1, &texture);
+	glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+	glBindTexture(textype, texture);
+	glTexImage2D(textype, 0, GL_RGBA8, program->outwidth, program->outheight, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+	glTexParameteri(textype, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+	glTexParameteri(textype, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+	glTexParameteri(textype, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+	glTexParameteri(textype, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+	glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, textype, texture, 0);
+	GLenum glerror = glGetError();
+	GLenum status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+	glBindTexture(textype, 0);
+	glBindFramebuffer(GL_FRAMEBUFFER, 0);
+	if (glerror != GL_NO_ERROR || status != GL_FRAMEBUFFER_COMPLETE)
+	{
+		err("segl: buffer %s out buffer error %#x status %#x", name, glerror, status);
+		glDeleteFramebuffers(1, &fbo);
+		glDeleteTextures(1, &texture);
+		return NULL;
+	}
+	GL_Buffer_t *out = calloc(1, sizeof(*out));
+	out->fbo = fbo;
+	out->texture = texture;
+	out->textype = textype;
+	out->egltarget = EGL_GL_TEXTURE_2D;
+	out->name = name;
+	return out;
+}
+
 static GL_Buffer_t *gltexture_create(GLProgram_t *program, const char *name, const char *src)
 {
+	if (src && !strcmp("out", src))
+	{
+		GLProgram_t *last = program;
+#if GLES3_MULTIPROGRAMS
+		while (last->next)
+			last = last->next;
+#endif
+		if (last->outwidth == 0)
+			_glprog_surfacesize(last);
+		return _glbuffer_createout(last, name);
+	}
 	GLenum textype = GL_TEXTURE_EXTERNAL_OES;
 	GLuint texture;
 	glGenTextures(1, &texture);
@@ -498,8 +570,19 @@ static uint32_t gltexture_id(GL_Buffer_t *glbuffer)
 	return glbuffer->texture;
 }
 
+static uint32_t gltexture_framebuffer(GL_Buffer_t *glbuffer)
+{
+	return glbuffer->fbo;
+}
+
 static void gltexture_destroy(GL_Buffer_t *glbuffer)
 {
+	if (glbuffer == NULL)
+		return;
+	if (glbuffer->fbo)
+		glDeleteFramebuffers(1, &glbuffer->fbo);
+	if (glbuffer->texture)
+		glDeleteTextures(1, &glbuffer->texture);
 	free(glbuffer);
 }
 
@@ -520,6 +603,16 @@ static int glprog_run(GLProgram_t *program, GL_Buffer_t *buffer)
 		}
 	}
 	else
+#else
+	if (program->out && program->out->fbo)
+		glBindFramebuffer(GL_FRAMEBUFFER, program->out->fbo);
+	else
+	{
+		glBindFramebuffer(GL_FRAMEBUFFER, 0);
+		if (program->outwidth == 0)
+			_glprog_surfacesize(program);
+	}
+	glViewport(0, 0, program->outwidth, program->outheight);
 #endif
 		glClear(GL_COLOR_BUFFER_BIT);
 
@@ -550,6 +643,11 @@ static int glprog_run(GLProgram_t *program, GL_Buffer_t *buffer)
 	return 0;
 }
 
+static void glprog_flush(GLProgram_t *program)
+{
+	glFlush();
+}
+
 static void glprog_stop(GLProgram_t *program, GL_Buffer_t *buffer)
 {
 	glUseProgram(0);
@@ -573,7 +671,7 @@ static void glprog_destroy(GLProgram_t *program)
 #if GLES3_EXTERNALOUTPUT
 #if GLES3_MULTIPROGRAMS
 	if (program->next)
-		return glprog_destroy(program->next);
+		glprog_destroy(program->next);
 #endif
 	if (program->out)
 	{
@@ -581,6 +679,9 @@ static void glprog_destroy(GLProgram_t *program)
 		glDeleteTextures(1, &program->out->texture);
 		free(program->out);
 	}
+#else
+	if (program->next && program->out)
+		gltexture_destroy(program->out);
 #endif
 	free(program->config);
 	GLProgram_Uniform_t *uniform = program->controls;
@@ -590,7 +691,6 @@ static void glprog_destroy(GLProgram_t *program)
 		_glprog_uniform_destroy(uniform);
 		uniform = next;
 	}
-	free(program->config);
 	free(program);
 }
 
@@ -598,14 +698,17 @@ static EGLProg_ops_t gles3_ops = {
 	.name = "gles3",
 	.create = glprog_create,
 	.setup = glprog_setup,
+	.setoutput = glprog_setoutput,
 	.buffer = {
 		.create = gltexture_create,
 		.attach = gltexture_attach,
 		.id = gltexture_id,
+		.framebuffer = gltexture_framebuffer,
 		.destroy = gltexture_destroy,
 	},
 	.run = glprog_run,
 	.stop = glprog_stop,
+	.flush = glprog_flush,
 	.setuniform = glprog_setuniform,
 	.destroy = glprog_destroy,
 	.loadjsonsetting = NULL,

@@ -5,6 +5,7 @@
 #include <errno.h>
 #include <inttypes.h>
 #include <fcntl.h>
+#include <unistd.h>
 #include <sys/stat.h>
 
 #include <EGL/egl.h>
@@ -26,6 +27,7 @@ EXT_API int segl_queue(EGL_t *dev, int id, void *mem, size_t bytesused, int flag
 EXT_API int segl_dequeue(EGL_t *dev, void **mem, size_t *bytesused, int *flags);
 
 static const EGLNative_t *_segl_get_native(const char *name);
+static const EGLExport_t *_segl_get_export(const char *name);
 
 const EGLNative_t * _natives[5] = {0};
 
@@ -75,8 +77,15 @@ struct EGL_s
 	GLProgram_t *programs;
 	GLBuffer_t *buffers;
 	void *arraybuffers;
-	int curbufferid;
 	int nbuffers;
+	GLBuffer_t *fifo;
+	GLBuffer_t *fifoend;
+	int nfifos;
+	int fence;
+#ifdef SEGL_INFLIGHT
+	int depth;
+	int ninflight;
+#endif
 };
 
 #ifndef EGL_KHR_image
@@ -179,6 +188,14 @@ static int _egl_configinfo(EGLDisplay eglDisplay, EGLConfig eglConfig)
 }
 #endif
 
+static void _egl_makecurrent(EGL_t *dev)
+{
+	if (eglGetCurrentContext() == dev->eglcontext)
+		return;
+	if (!eglMakeCurrent(dev->egldisplay, dev->eglsurface, dev->eglsurface, dev->eglcontext))
+		err("segl: %s make current error %#x", dev->config->parent.name, eglGetError());
+}
+
 static EGL_t *_egl_create(const char *devicename, device_type_e type, EGLConfig_t *config)
 {
 	uint32_t width = config->parent.width;
@@ -203,7 +220,6 @@ static EGL_t *_egl_create(const char *devicename, device_type_e type, EGLConfig_
 	dev->program_ops = prog_ops;
 	dev->programs = programs;
 
-	dev->curbufferid = -1;
 	dev->type = type;
 	warn("segl: create device %ux%u %.4s", width, height, (char *)&dev->config->parent.fourcc);
 	return dev;
@@ -224,6 +240,8 @@ EXT_API EGL_t *segl_create(const char *devicename, device_type_e type, EGLConfig
 	if (!config->transfer.height)
 		config->transfer.height = config->parent.height;
 
+	if (config->native == NULL)
+		config->native = _natives[0];
 	const EGLNative_t * native = config->native;
 	if (type == device_transfer && config->export && config->export->native)
 	{
@@ -236,6 +254,10 @@ EXT_API EGL_t *segl_create(const char *devicename, device_type_e type, EGLConfig
 		err("segl: native is not available");
 		return NULL;
 	}
+	warn("segl: native %s", native->name);
+	if (config->export)
+		warn("segl: export %s", config->export->name);
+
 	void *nativectx = native->create(config);
 	if (nativectx == NULL)
 		return NULL;
@@ -345,7 +367,6 @@ EXT_API EGL_t *segl_create(const char *devicename, device_type_e type, EGLConfig
 
 		dev->native = native;
 		dev->native_ctx = nativectx;
-		dev->curbufferid = -1;
 	}
 	return dev;
 }
@@ -480,6 +501,7 @@ static int texture_frommem(EGL_t *dev, GLBuffer_t *buffer, void *mem, size_t siz
 static int segl_requestbuffer_output(EGL_t *dev, enum buf_type_e t, va_list ap)
 {
 	int ret = -1;
+	_egl_makecurrent(dev);
 	switch (t)
 	{
 		case buf_type_dmabuf:
@@ -493,6 +515,7 @@ static int segl_requestbuffer_output(EGL_t *dev, enum buf_type_e t, va_list ap)
 				ret = texture_fromdma(dev, &dev->buffers[i], targets[i], size);
 				if (ret)
 					break;
+				dev->buffers[i].id = i;
 				dev->nbuffers++;
 			}
 		}
@@ -508,6 +531,7 @@ static int segl_requestbuffer_output(EGL_t *dev, enum buf_type_e t, va_list ap)
 				ret = texture_frommem(dev, &dev->buffers[i], targets[i], size);
 				if (ret)
 					break;
+				dev->buffers[i].id = i;
 				dev->nbuffers++;
 			}
 		}
@@ -640,6 +664,8 @@ EXT_API EGL_t *segl_duplicate(EGL_t *dev, EGLConfig_t **pconfig)
 	memset(&(*pconfig)->parent, 0, sizeof((*pconfig)->parent));
 	sconfig_mergedefinition(&(*pconfig)->parent, &dev->config->transfer);
 	sconfig_mergedefinition(&(*pconfig)->parent, &dev->config->parent);
+	if (!dev->config->transfer.stride)
+		(*pconfig)->parent.stride = 0;
 	dup->config = *pconfig;
 	uint32_t width = dup->config->parent.width;
 	uint32_t height = dup->config->parent.height;
@@ -649,6 +675,7 @@ EXT_API EGL_t *segl_duplicate(EGL_t *dev, EGLConfig_t **pconfig)
 	dup->export = _exports[0];
 	if (dup->config->export)
 		dup->export = dup->config->export;
+	_egl_makecurrent(dev);
 	dup->export_ctx = dup->export->create(dup, dev->egldisplay, dev->eglcontext);
 	if (!dup->export_ctx)
 	{
@@ -669,10 +696,211 @@ EXT_API EGL_t *segl_duplicate(EGL_t *dev, EGLConfig_t **pconfig)
 		dup->buffers[i].id = i;
 		dup->buffers[i].size = size;
 		dup->buffers[i].pitch = fformat->stride_factor[0];
-		dup->export->setbuffer(dup->export_ctx, &dup->buffers[i]);
+		if (dup->export->setbuffer(dup->export_ctx, &dup->buffers[i]) < 0)
+		{
+			err("segl: export %s not usable", dup->export->name);
+			/// release the buffers already given (and the failed one), then the export
+			for (int j = 0; j <= i; j++)
+				_egl_releasebuffer(dup, j);
+			dup->export->destroy(dup->export_ctx);
+			free(dup->buffers);
+			dev->dup = NULL;
+			free(dup);
+			return NULL;
+		}
+	}
+	/// the export may align the lines
+	if (dup->config->parent.stride == 0 && dup->nbuffers > 0 &&
+		dup->buffers[0].pitch >= width * fformat->stride_factor[0])
+		dup->config->parent.stride = dup->buffers[0].pitch;
+	if (dup->config->parent.modifiers == 0 && dup->nbuffers > 0 && dup->buffers[0].modifiers)
+	{
+		dup->config->parent.modifiers = dup->buffers[0].modifiers;
+		warn("segl: export %s gives the format modifier %#"PRIx64, dup->export->name, dup->config->parent.modifiers);
 	}
 	return dup;
 }
+
+static GLBuffer_t *_egl_firstqueuedbuffer(EGL_t *dev)
+{
+	int id = 0;
+	if (dev->fifoend)
+		id = (dev->fifoend->id + 1) % dev->nbuffers;
+	if (dev->buffers[id].state == queued)
+		return &dev->buffers[id];
+	/// this should arrive only if the next plugin lost a buffer
+	id = 0;
+	while (id < dev->nbuffers && dev->buffers[id].state != queued) id++;
+	if (id == dev->nbuffers)
+		return NULL;
+	return &dev->buffers[id];
+}
+
+static int _egl_pushbuffer(EGL_t *dev, int id)
+{
+	if (dev->nfifos == dev->nbuffers)
+	{
+		errno = EAGAIN;
+		return -1;
+	}
+
+	GLBuffer_t *buffer = &dev->buffers[id];
+	buffer->state = queued;
+	if (dev->fifo)
+	{
+		dev->fifoend->next = buffer;
+	}
+	else
+		dev->fifo = buffer;
+	dev->fifoend = buffer;
+	dev->nfifos++;
+
+	return dev->nfifos;
+}
+
+static int _egl_popbuffer(EGL_t *dev)
+{
+	if (dev->fifo == NULL)
+	{
+		errno = EAGAIN;
+		return -1;
+	}
+	GLBuffer_t *buffer = dev->fifo;
+	if (buffer->state != ready)
+	{
+		errno = EAGAIN;
+		return -1;
+	}
+	dev->fifo = dev->fifo->next;
+	dev->nfifos--;
+	buffer->next = NULL;
+	return buffer->id;
+}
+
+#ifdef EGL_KHR_fence_sync
+static PFNEGLCREATESYNCKHRPROC _eglCreateSyncKHR = NULL;
+static PFNEGLDESTROYSYNCKHRPROC _eglDestroySyncKHR = NULL;
+static PFNEGLCLIENTWAITSYNCKHRPROC _eglClientWaitSyncKHR = NULL;
+#endif
+#ifdef EGL_ANDROID_native_fence_sync
+static PFNEGLDUPNATIVEFENCEFDANDROIDPROC _eglDupNativeFenceFDANDROID = NULL;
+#endif
+
+enum
+{
+	SEGL_FENCE_NONE,
+	SEGL_FENCE_KHR,
+	SEGL_FENCE_NATIVE,
+};
+
+static int _egl_initfence(EGL_t *dev, GL_Buffer_t *out)
+{
+	if (out == NULL)
+		return 0;
+#ifdef EGL_KHR_fence_sync
+	if (_egl_hasextension(dev->egldisplay, "EGL_KHR_fence_sync"))
+	{
+		_eglCreateSyncKHR = (void *)eglGetProcAddress("eglCreateSyncKHR");
+		_eglDestroySyncKHR = (void *)eglGetProcAddress("eglDestroySyncKHR");
+		_eglClientWaitSyncKHR = (void *)eglGetProcAddress("eglClientWaitSyncKHR");
+		if (_eglCreateSyncKHR && _eglDestroySyncKHR && _eglClientWaitSyncKHR)
+		{
+#if defined(EGL_ANDROID_native_fence_sync) && (defined(SEGL_INFLIGHT) || defined(SEGL_FENCEFD))
+			if (_egl_hasextension(dev->egldisplay, "EGL_ANDROID_native_fence_sync"))
+				_eglDupNativeFenceFDANDROID = (void *)eglGetProcAddress("eglDupNativeFenceFDANDROID");
+			if (_eglDupNativeFenceFDANDROID)
+			{
+				dbg("segl: %s waits the rendering with EGL native fences", dev->config->parent.name);
+				return SEGL_FENCE_NATIVE;
+			}
+#endif
+			dbg("segl: %s waits the rendering with EGL fences", dev->config->parent.name);
+			return SEGL_FENCE_KHR;
+		}
+	}
+#endif
+	warn("segl: EGL_KHR_fence_sync not available, %s doesn't wait the end of the rendering",
+		dev->config->parent.name);
+	return SEGL_FENCE_NONE;
+}
+
+static void _egl_createfence(EGL_t *dev, GLBuffer_t *buffer)
+{
+#ifdef EGL_KHR_fence_sync
+	EGLenum type = EGL_SYNC_FENCE_KHR;
+#ifdef EGL_ANDROID_native_fence_sync
+	if (dev->fence == SEGL_FENCE_NATIVE)
+		type = EGL_SYNC_NATIVE_FENCE_ANDROID;
+#endif
+	EGLSyncKHR sync = _eglCreateSyncKHR(dev->egldisplay, type, NULL);
+	if (sync == EGL_NO_SYNC_KHR)
+	{
+		err("segl: fence error %#x", eglGetError());
+		return;
+	}
+	/// the swap of a pbuffer does nothing: sends the commands to the GPU now
+	if (dev->program_ops->flush)
+		dev->program_ops->flush(dev->programs);
+	buffer->sync = sync;
+	buffer->syncfd = -1;
+#ifdef EGL_ANDROID_native_fence_sync
+	/// the file descriptor exists only after the flush
+	if (dev->fence == SEGL_FENCE_NATIVE)
+	{
+		buffer->syncfd = _eglDupNativeFenceFDANDROID(dev->egldisplay, sync);
+		if (buffer->syncfd < 0)
+			err("segl: %s fence without file descriptor %#x", dev->config->parent.name, eglGetError());
+	}
+#endif
+#endif
+}
+
+static void _egl_destroyfence(EGL_t *dev, GLBuffer_t *out)
+{
+#ifdef EGL_KHR_fence_sync
+	if (out->sync && _eglDestroySyncKHR)
+		_eglDestroySyncKHR(dev->egldisplay, out->sync);
+#endif
+	if (out->sync && out->syncfd >= 0)
+		close(out->syncfd);
+	out->syncfd = -1;
+	out->sync = NULL;
+}
+
+static int _egl_waitfence(EGL_t *dev, GLBuffer_t *buffer)
+{
+#ifdef EGL_KHR_fence_sync
+	if (buffer->sync == NULL || _eglClientWaitSyncKHR == NULL)
+		return 0;
+	EGLTimeKHR timeout = (buffer->syncfd >= 0)? 0 : 1000000000ULL;
+	EGLint ret = _eglClientWaitSyncKHR(dev->egldisplay, buffer->sync,
+			EGL_SYNC_FLUSH_COMMANDS_BIT_KHR, timeout);
+	if (ret == EGL_TIMEOUT_EXPIRED_KHR && timeout == 0)
+	{
+		errno = EAGAIN;
+		return -1;
+	}
+	if (ret != EGL_CONDITION_SATISFIED_KHR)
+		err("segl: %s buffer %d rendering not finished (%#x)", dev->config->parent.name, buffer->id, ret);
+#endif
+	_egl_destroyfence(dev, buffer);
+	return 0;
+}
+
+#if !defined(SEGL_INFLIGHT) && defined(SEGL_FENCEFD)
+static int _egl_inputdone(EGL_t *dev, GLBuffer_t *buffer)
+{
+#ifdef EGL_KHR_fence_sync
+	GLBuffer_t *out = buffer->out;
+	if (dev->fence != SEGL_FENCE_NATIVE || out == NULL || out->sync == NULL)
+		return 1;
+	EGLint ret = _eglClientWaitSyncKHR(dev->egldisplay, out->sync, 0, 0);
+	return (ret != EGL_TIMEOUT_EXPIRED_KHR);
+#else
+	return 1;
+#endif
+}
+#endif
 
 EXT_API int segl_start(EGL_t *dev)
 {
@@ -684,7 +912,8 @@ EXT_API int segl_start(EGL_t *dev)
 			if (segl_queue(dev, i, NULL, 0, 0))
 				return -1;
 		}
-		dev->curbufferid = 0;
+		dev->fifo = NULL;
+		dev->nfifos = 0;
 		return 0;
 	}
 
@@ -692,10 +921,23 @@ EXT_API int segl_start(EGL_t *dev)
 	GL_Buffer_t *out = NULL;
 	if (dev->dup)
 		out = dev->dup->export->out(dev->dup->export_ctx);
+	_egl_makecurrent(dev);
 	dev->program_ops->setup(dev->programs, out);
-
-	eglMakeCurrent(dev->egldisplay, dev->eglsurface, dev->eglsurface, dev->eglcontext);
-	dev->curbufferid = -1;
+	dev->fence = _egl_initfence(dev, out);
+#ifdef SEGL_INFLIGHT
+	dev->depth = 1;
+	dev->ninflight = 0;
+	if (dev->fence && dev->config->inflight > 1)
+	{
+		dev->depth = dev->config->inflight;
+		if (dev->native->inflight >= 0 && dev->depth > dev->native->inflight)
+			dev->depth = (dev->native->inflight > 0)? dev->native->inflight : 1;
+	}
+	else if (dev->config->inflight > 1)
+		warn("segl: %s renders only 1 image at the same time without fence", dev->config->parent.name);
+	if (dev->depth > 1)
+		dbg("segl: %s renders up to %d images at the same time", dev->config->parent.name, dev->depth);
+#endif
 	return 0;
 }
 
@@ -707,11 +949,105 @@ EXT_API int segl_stop(EGL_t *dev)
 	return 0;
 };
 
+static void _egl_pushoutbuffer(EGL_t *dev, GLBuffer_t *out)
+{
+	if (out && _egl_pushbuffer(dev->dup, out->id) > 0)
+		out->state = ready;
+	else if (dev->dup)
+	{
+		if (out)
+		{
+#ifndef SEGL_INFLIGHT
+			_egl_destroyfence(dev, out);
+#endif
+			out->state = queued;
+		}
+		dbg("segl: %s frame dropped, no free buffer", dev->config->parent.name);
+	}
+}
+
+static int _egl_flushfifo(EGL_t *dev)
+{
+	GLBuffer_t *buffer = dev->fifo;
+#ifdef SEGL_INFLIGHT
+	for (; buffer != NULL && buffer->state != queued; buffer = buffer->next);
+	if (buffer == NULL || dev->ninflight >= dev->depth)
+		return 0;
+#endif
+#ifndef SEGL_FASTGPU
+	_egl_makecurrent(dev);
+#endif
+	EGL_t *dup = dev->dup;
+	GLBuffer_t *out = NULL;
+	if (dup)
+	{
+		out = _egl_firstqueuedbuffer(dup);
+#ifndef SEGL_INFLIGHT
+		/// with a fence, the image is only into the output buffer: no rendering without it
+		if (out == NULL && dev->fence)
+		{
+			buffer->state = ready;
+			dbg("segl: %s frame dropped, no free buffer", dev->config->parent.name);
+			return 0;
+		}
+#endif
+		if (out)
+			out->state = reserved;
+		buffer->out = out;
+		if (dup->export->submit && dup->export->submit(dup->export_ctx, out))
+			goto drop;
+	}
+	dev->program_ops->run(dev->programs, buffer->private);
+	errno = 0;
+	if (eglSwapBuffers(dev->egldisplay, dev->eglsurface) == EGL_FALSE)
+		err("EGL swapbuffers error %m");
+	// errno is set to EAGAIN after eglSwapBuffers
+	errno = 0;
+#ifndef SEGL_INFLIGHT
+	/// the consumer waits the end of the rendering with the fence of the output buffer
+	if (out && dev->fence)
+		_egl_createfence(dev, out);
+#else
+	if (dev->fence)
+		_egl_createfence(dev, buffer);
+#endif
+	int ret = dev->native->flush(dev->native_ctx);
+	if (ret)
+		goto drop;
+#ifndef SEGL_INFLIGHT
+	buffer->state = ready;
+	_egl_pushoutbuffer(dev, out);
+	return 0;
+#else
+	buffer->state = rendering;
+	dev->ninflight++;
+	/// the next images of the fifo
+	return _egl_flushfifo(dev);
+#endif
+
+drop:
+#ifdef SEGL_INFLIGHT
+	_egl_destroyfence(dev, buffer);
+#endif
+	if (out)
+	{
+#ifndef SEGL_INFLIGHT
+		_egl_destroyfence(dev, out);
+#endif
+		out->state = queued;
+	}
+	buffer->out = NULL;
+#ifndef SEGL_INFLIGHT
+	buffer->state = dequeued;
+#endif
+	return -1;
+}
+
 EXT_API int segl_queue(EGL_t *dev, int id, void *mem, size_t bytesused, int flags)
 {
 	errno = 0;
 
-	if ((int)id > dev->nbuffers)
+	if (id < 0 || id >= dev->nbuffers)
 	{
 		err("segl: unknown buffer id %d", id);
 		return -1;
@@ -723,58 +1059,53 @@ EXT_API int segl_queue(EGL_t *dev, int id, void *mem, size_t bytesused, int flag
 		buffer->state = queued;
 		return 0;
 	}
-	if (dev->curbufferid != -1)
-	{
-		errno = EAGAIN;
-		return -1;
-	}
 
 	buffer->modifiers = 0;
 	if (flags & FB_FLAGS_MODIFIER)
 		buffer->modifiers = dev->config->parent.modifiers;
 
-	dev->program_ops->run(dev->programs, buffer->private);
-	errno = 0;
-	if (eglSwapBuffers(dev->egldisplay, dev->eglsurface) == EGL_FALSE)
-		err("EGL swapbuffers error %m");
-	// errno is set to EAGAIN after eglSwapBuffers
-	errno = 0;
-	int ret = dev->native->flush(dev->native_ctx);
-	if (!ret)
+	int ret = _egl_pushbuffer(dev, id);
+	if (ret < 0)
+		return -1;
+#ifndef SEGL_INFLIGHT
+	if (ret == 1)
+		return _egl_flushfifo(dev);
+#else
+	buffer->out = NULL;
+	if (_egl_flushfifo(dev) < 0)
 	{
-		dev->curbufferid = id;
-		if (dev->dup)
-		{
-			buffer = &dev->dup->buffers[id];
-			if (buffer->state == queued)
-			{
-				buffer->state = ready;
-			}
-		}
+		err("segl: %s rendering error", dev->config->parent.name);
+		return -1;
 	}
-	return ret;
+#endif
+	return 0;
 }
 
 EXT_API int segl_dequeue(EGL_t *dev, void **mem, size_t *bytesused, int *flags)
 {
+	int ret = 0;
 	errno = 0;
-	int id = dev->curbufferid;
 	if (dev->type == device_input)
 	{
-		if (id == -1)
+#ifndef SEGL_INFLIGHT
+		/// the end of the rendering of the oldest buffer,
+		/// blocking without SEGL_FENCEFD, with the fence fd otherwise
+		ret = (dev->fifo)? _egl_waitfence(dev, dev->fifo) : 0;
+		if (ret < 0)
+			return -1;
+#endif
+		/// the export may write the buffer after the rendering (drm writeback):
+		/// its flush returns 1 until the buffer is written, without blocking
+		if (dev->fifo && dev->fifo->state == ready &&
+			dev->export->flush(dev->export_ctx, dev->fifo) > 0)
 		{
 			errno = EAGAIN;
-			return id;
+			return -1;
 		}
+		int id = _egl_popbuffer(dev);
+		if (id < 0)
+			return -1;
 		GLBuffer_t *buffer = &dev->buffers[id];
-		if (!buffer)
-			return -1;
-		if (buffer->state != ready)
-		{
-			errno = EAGAIN;
-			return -1;
-		}
-		dev->export->flush(dev->export_ctx, buffer);
 		if (mem)
 			*mem = buffer->memory;
 
@@ -783,28 +1114,98 @@ EXT_API int segl_dequeue(EGL_t *dev, void **mem, size_t *bytesused, int *flags)
 		if (bytesused)
 			*bytesused = buffer->size;
 		buffer->state = dequeued;
-		dev->curbufferid++;
-		dev->curbufferid %= dev->nbuffers;
-		return id;
+		return buffer->id;
 	}
-	if (id == -1)
+#ifndef SEGL_INFLIGHT
+#ifdef SEGL_FENCEFD
+	if (dev->fifo && !_egl_inputdone(dev, dev->fifo))
 	{
 		errno = EAGAIN;
 		return -1;
 	}
-	dev->curbufferid = -1;
-	GLBuffer_t *buffer = &dev->buffers[id];
-	dev->program_ops->stop(dev->programs, buffer->private);
-	if (dev->native->sync(dev->native_ctx) < 0)
+#endif
+#else
+	GLBuffer_t *buffer = dev->fifo;
+	if (buffer && buffer->state == queued && _egl_flushfifo(dev) < 0)
 		return -1;
+	if (buffer == NULL || buffer->state != rendering)
+	{
+		errno = EAGAIN;
+		return -1;
+	}
+#endif
+#ifndef SEGL_INFLIGHT
+	ret = dev->native->sync(dev->native_ctx);
+	if (ret < 0)
+		return -1;
+	int id = _egl_popbuffer(dev);
+	if (id < 0)
+		return -1;
+	GLBuffer_t *buffer = &dev->buffers[id];
+	buffer->state = dequeued;
+	buffer->out = NULL;
 
+#endif
+#ifndef SEGL_FASTGPU
+	_egl_makecurrent(dev);
+#endif
+#ifdef SEGL_INFLIGHT
+	/// waits the end of the oldest image only, the next ones go on rendering
+	if (_egl_waitfence(dev, buffer) < 0)
+		return -1;
+#endif
+	dev->program_ops->stop(dev->programs, buffer->private);
+#ifdef SEGL_INFLIGHT
+	ret = dev->native->sync(dev->native_ctx);
+	if (ret < 0)
+		return -1;
+#endif
+#ifndef SEGL_INFLIGHT
+	if (dev->nfifos > 0 && _egl_flushfifo(dev))
+		return -1;
+#else
+	buffer->state = ready;
+	dev->ninflight--;
+	GLBuffer_t *out = buffer->out;
+	buffer->out = NULL;
+	_egl_pushoutbuffer(dev, out);
+	int id = _egl_popbuffer(dev);
+	if (id < 0)
+		return -1;
+	buffer->state = dequeued;
+	if (_egl_flushfifo(dev) < 0)
+		return -1;
+	errno = 0;
+#endif
 	return id;
 }
 
 EXT_API int segl_fd(EGL_t *dev, int writer)
 {
-	if (writer && dev->curbufferid == -1)
+#ifndef SEGL_INFLIGHT
+#ifdef SEGL_FENCEFD
+	if (dev->type == device_input && !writer && dev->fifo && dev->fifo->sync && dev->fifo->syncfd >= 0)
+		return dev->fifo->syncfd;
+	if (dev->type != device_input && writer == 2 && dev->fifo && !_egl_inputdone(dev, dev->fifo))
+		return dev->fifo->out->syncfd;
+#endif
+#else
+	if (dev->type != device_input && dev->fence == SEGL_FENCE_NATIVE && writer)
+	{
+		/// the end of the oldest rendering wakes up the main loop (readable fd)
+		if (writer == 1)
+			return -1;
+		if (dev->nfifos == 0)
+			return 0;
+		if (dev->fifo->state == rendering && dev->fifo->sync && dev->fifo->syncfd >= 0)
+			return dev->fifo->syncfd;
+		return -1;
+	}
+#endif
+	if (writer && dev->nfifos == 0)
 		return 0;
+	if (writer == 2 && dev->type != device_input)
+		return dev->native->fd(dev->native_ctx);
 	if (writer)
 		return -1;
 	if (dev->type == device_input)
@@ -829,6 +1230,14 @@ GLProgram_t *segl_program(EGL_t *dev)
 
 EXT_API void segl_destroy(EGL_t *dev)
 {
+	_egl_makecurrent(dev);
+	for (int i = 0; i < dev->nbuffers; i++)
+	{
+		_egl_destroyfence(dev, &dev->buffers[i]);
+		_egl_releasebuffer(dev,i);
+	}
+	if (dev->export_ctx)
+		dev->export->destroy(dev->export_ctx);
 	if (dev->type != device_input)
 	{
 		dev->program_ops->destroy(dev->programs);
@@ -836,14 +1245,12 @@ EXT_API void segl_destroy(EGL_t *dev)
 		eglDestroyContext(dev->egldisplay, dev->eglcontext);
 		dev->native->destroy(dev->native_ctx);
 	}
-	for (int i = 0; i < dev->nbuffers; i++)
-	{
-		_egl_releasebuffer(dev,i);
-	}
 	if (dev->arraybuffers)
 		free(dev->arraybuffers);
-	if (dev->export_ctx)
-		dev->export->destroy(dev->export_ctx);
+	if (dev->dup == NULL && dev->config->program)
+		free(dev->config->program);
+	if (dev->dup == NULL && dev->config->device)
+		free(dev->config->device);
 	if (dev->config)
 		free(dev->config);
 	free(dev);
@@ -858,42 +1265,70 @@ DeviceConf_t * segl_createconfig(const char *name)
 #endif
 	devconfig->nbuffers = MAX_BUFFERS;
 	devconfig->export = NULL;
-	devconfig->native = _natives[0];
-	const char *program = strstr(name, "program=");
+	devconfig->native = NULL;
+	const char *device = sconfig_option(name, "device=");
+	if (device)
+	{
+		devconfig->device = sconfig_dupoption(device);
+	}
+	const char *program = sconfig_option(name, "program=");
 	if (program)
 	{
-		devconfig->program = program + 8;
+		devconfig->program = sconfig_dupoption(program);
 	}
-	const char *native = strstr(name, "native=");
+	const char *native = sconfig_option(name, "native=");
 	if (native != NULL)
 	{
-		for (int i = 0; i < (sizeof(_natives) / sizeof(*_natives)); i++)
-		{
-			if (_natives[i] && strstr(native + 7, _natives[i]->name) != NULL)
-				devconfig->native = _natives[i];
-		}
-		dbg("segl: config %s", devconfig->native->name);
+		devconfig->native = _segl_get_native(native + 7);
 	}
-	if (strstr(name, "noprogram") != NULL)
+	const char *export = sconfig_option(name, "export=");
+	if (export != NULL)
+	{
+		devconfig->export = _segl_get_export(export + 7);
+	}
+	if (sconfig_option(name, "noprogram") != NULL)
 		devconfig->mode |= SEGL_NOPROGRAM;
-	const char *nbuffers = strstr(name, "nbuffers=");
+	const char *nbuffers = sconfig_option(name, "nbuffers=");
 	if (nbuffers)
-		devconfig->nbuffers = strtol(nbuffers + 9, NULL, 10);
+		devconfig->nbuffers = sconfig_intoption(nbuffers);
+	if (!devconfig->nbuffers)
+		devconfig->nbuffers = MAX_BUFFERS;
+#ifdef SEGL_INFLIGHT
+	const char *inflight = sconfig_option(name, "inflight=");
+	if (inflight)
+		devconfig->inflight = sconfig_intoption(nbuffers);(inflight);
+#endif
 	return (DeviceConf_t *)devconfig;
 }
 
 static const EGLNative_t *_segl_get_native(const char *name)
 {
 	const EGLNative_t *native = NULL;
+	size_t length = strcspn(name,",");
 	for (int i = 0; i < sizeof(_natives) / sizeof(*_natives) && _natives[i]; i++)
 	{
-		if (!strcmp(_natives[i]->name, name))
+		if (!strncmp(_natives[i]->name, name, length))
 		{
 			native = _natives[i];
 			break;
 		}
 	}
 	return native;
+}
+
+static const EGLExport_t *_segl_get_export(const char *name)
+{
+	const EGLExport_t *export= NULL;
+	size_t length = strcspn(name,",");
+	for (int i = 0; i < sizeof(_exports) / sizeof(*_exports) && _exports[i]; i++)
+	{
+		if (!strncmp(_exports[i]->name, name,length))
+		{
+			export = _exports[i];
+			break;
+		}
+	}
+	return export;
 }
 
 #ifdef HAVE_JANSSON
@@ -953,20 +1388,16 @@ int segl_loadjsonconfiguration(void *arg, void *entry)
 	{
 		native = json_array_get(native, 0);
 	}
-	if (native && json_is_string(native))
+	if (native && json_is_string(native) && config->native == NULL)
 	{
 		const char *value = json_string_value(native);
-		const EGLNative_t *native = _segl_get_native(value);
-		if (native != NULL && config->native == _natives[0])
-		{
-			config->native = native;
-		}
+		config->native = _segl_get_native(value);
 	}
 	json_t *device = json_object_get(jconfig, "device");
-	if (device && json_is_string(device))
+	if (device && config->device == NULL && json_is_string(device))
 	{
 		const char *value = json_string_value(device);
-		config->device = value;
+		config->device = strdup(value);
 	}
 	json_t *definition = json_object_get(jconfig, "definition");
 	sconfig_loaddefinition(&config->parent, definition);
@@ -983,21 +1414,19 @@ int segl_loadjsonconfiguration(void *arg, void *entry)
 	json_t *export = json_object_get(jconfig, "export");
 	if (!export)
 		export = json_object_get(transfer, "export");
-	if (export && json_is_string(export))
+	if (export && json_is_string(export) && config->export == NULL)
 	{
 		const char *value = json_string_value(export);
-		for (int i = 0; i < sizeof(_exports) / sizeof(*_exports) && _exports[i]; i++)
-		{
-			if (!strcmp(_exports[i]->name, value))
-			{
-				config->export = _exports[i];
-				break;
-			}
-		}
+		config->export = _segl_get_export(value);
 	}
 	json_t *nbuffers = json_object_get(jconfig, "nbuffers");
-	if (nbuffers && config->nbuffers != MAX_BUFFERS && json_is_integer(nbuffers))
+	if (nbuffers && config->nbuffers == MAX_BUFFERS && json_is_integer(nbuffers))
 		config->nbuffers = json_integer_value(nbuffers);
+#ifdef SEGL_INFLIGHT
+	json_t *inflight = json_object_get(jconfig, "inflight");
+	if (inflight && config->inflight == 0 && json_is_integer(inflight))
+		config->inflight = json_integer_value(inflight);
+#endif
 
 	return 0;
 }

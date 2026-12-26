@@ -55,6 +55,10 @@ struct GLBuffer_s
 	uint64_t modifiers;
 	void* private;
 	FrameBuffer_state_e state;
+	GLBuffer_t *next;
+	GLBuffer_t *out;
+	void *sync;
+	int syncfd;
 };
 
 typedef struct GLProgram_s GLProgram_t;
@@ -70,10 +74,13 @@ struct EGLConfig_s
 	DeviceConf_t parent;
 	DeviceConf_t transfer;
 	int nbuffers;
+#ifdef SEGL_INFLIGHT
+	int inflight;
+#endif
 	const EGLNative_t *native;
-	const char *device;
+	char *device;
 	const EGLProg_ops_t *prog_ops;
-	const char *program;
+	char *program;
 	EGLConfig_Program_t *programs;
 	const EGLExport_t *export;
 	int type;
@@ -93,6 +100,9 @@ struct EGLNative_s
 	int (*flush)(void *native);
 	int (*sync)(void *native);
 	void (*destroy)(void *native);
+#ifdef SEGL_INFLIGHT
+	int inflight;
+#endif
 };
 typedef void (*segl_native_append_t)(EGLNative_t *native);
 
@@ -104,6 +114,7 @@ struct EGLExport_s
 	GL_Buffer_t * (*out)(void *arg);
 	int (*fd)(void *arg);
 	int (*setbuffer)(void *arg, GLBuffer_t *buffer);
+	int (*submit)(void *arg, GLBuffer_t *buffer);
 	int (*releasebuffer)(void *arg, GLBuffer_t *buffer);
 	int (*flush)(void *arg, GLBuffer_t *buffer);
 	void (*destroy)(void*arg);
@@ -113,13 +124,15 @@ typedef void (*segl_export_append_t)(EGLExport_t *export);
 
 typedef GLProgram_t *(*glprog_create_t)(EGLConfig_Program_t *config, uint32_t width, uint32_t height);
 typedef int (*glprog_setup_t)(GLProgram_t *program, GL_Buffer_t *out);
+typedef void (*glprog_setoutput_t)(GLProgram_t *program, GL_Buffer_t *out);
 typedef GL_Buffer_t *(*glbuffer_create_t)(GLProgram_t *program, const char *name, const char *src);
 typedef void (*glbuffer_attach_t)(GL_Buffer_t *glbuffer, EGLImageKHR image);
-typedef EGLImage (*glbuffer_getimage_t)(GL_Buffer_t *buffer, EGLDisplay egldisplay, EGLContext eglcontext);
+typedef uint32_t (*glbuffer_framebuffer_t)(GL_Buffer_t *glbuffer);
 typedef void (*glbuffer_destroy_t)(GL_Buffer_t *glbuffer);
 typedef uint32_t (*glbuffer_id_t)(GL_Buffer_t *glbuffer);
 typedef int (*glprog_run_t)(GLProgram_t *program, GL_Buffer_t *buffer);
 typedef void (*glprog_stop_t)(GLProgram_t *program, GL_Buffer_t *buffer);
+typedef void (*glprog_flush_t)(GLProgram_t *program);
 typedef int (*glprog_setuniform_t)(GLProgram_t *program, GLProgram_Uniform_t *uniform);
 typedef void (*glprog_destroy_t)(GLProgram_t *program);
 typedef int (*glprog_loadjsonsetting_t)(GLProgram_t *program, void *entry);
@@ -131,15 +144,17 @@ struct EGLProg_ops_s
 	glprog_create_t create;
 	glprog_create_t create_controler;
 	glprog_setup_t setup;
+	glprog_setoutput_t setoutput;
 	struct {
 		glbuffer_create_t create;
 		glbuffer_attach_t attach;
-		glbuffer_getimage_t getimage;
 		glbuffer_id_t id;
+		glbuffer_framebuffer_t framebuffer; ///< optional
 		glbuffer_destroy_t destroy;
 	} buffer;
 	glprog_run_t run;
 	glprog_stop_t stop;
+	glprog_flush_t flush;
 	glprog_setuniform_t setuniform;
 	glprog_destroy_t destroy;
 	glprog_loadjsonsetting_t loadjsonsetting;

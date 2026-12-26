@@ -51,8 +51,12 @@ struct GLProgram_s
 	GLuint vertexBufferObject[3];
 	int lasttextureid;
 	GL_Buffer_t *out;
+	/// size of the input texture
 	uint32_t width;
 	uint32_t height;
+	/// size of the drawn image
+	EGLint outwidth;
+	EGLint outheight;
 	uint32_t fourcc;
 	void *controls_data;
 	GLProgram_Uniform_t *controls;
@@ -537,8 +541,8 @@ static GLProgram_t *glprog_create(EGLConfig_Program_t *config, uint32_t width, u
 	if (config && config->next)
 	{
 		program->next = glprog_create(config->next, width, height);
-		if (program->next)
-			program->next->list = program->list;
+		for (GLProgram_t *it = program->next; it != NULL; it = it->next)
+			it->list = program->list;
 	}
 #if GLES2_ENABLE_DEBUGMESSAGES && defined(DEBUG)
 	/// disable traces about the copy from dma_buf linear to tiled memory of the GPU
@@ -578,10 +582,30 @@ static int _glbuffer_setframetexture(GLuint texture, GLenum textype, uint32_t wi
 	return 0;
 }
 
+static void _glprog_surfacesize(GLProgram_t *program)
+{
+	EGLDisplay display = eglGetCurrentDisplay();
+	EGLSurface surface = eglGetCurrentSurface(EGL_DRAW);
+	if (surface == EGL_NO_SURFACE ||
+		!eglQuerySurface(display, surface, EGL_WIDTH, &program->outwidth) ||
+		!eglQuerySurface(display, surface, EGL_HEIGHT, &program->outheight) ||
+		program->outwidth <= 0 || program->outheight <= 0)
+	{
+		program->outwidth = program->width;
+		program->outheight = program->height;
+	}
+	dbg("segl: %s draws into %dx%d", program->config?program->config->name:"", program->outwidth, program->outheight);
+}
+
 static GL_Buffer_t *_glbuffer_createout(GLProgram_t *program, const char *name)
 {
 	uint32_t width = program->width;
 	uint32_t height = program->height;
+	if (program->outwidth)
+	{
+		width = program->outwidth;
+		height = program->outheight;
+	}
 	GLenum textype = GL_TEXTURE_2D;
 	GLuint fbo;
 	GLuint texture = 0;
@@ -609,33 +633,19 @@ static GL_Buffer_t *_glbuffer_createout(GLProgram_t *program, const char *name)
 	return out;
 }
 
-static EGLImage glbuffer_getimage(GL_Buffer_t *buffer, EGLDisplay egldisplay, EGLContext eglcontext)
-{
-	const EGLint tattributes[] = {
-		EGL_IMAGE_PRESERVED, EGL_TRUE,
-		EGL_NONE,
-	};
-	const EGLint *attributes = tattributes;
-
-	/// eglCreateImage and eglCreateImageKHR have the same result
-	EGLImage image = eglCreateImageKHR(egldisplay, eglcontext,
-		buffer->egltarget, (void *)(long)buffer->texture, attributes);
-	return image;
-}
-
-static void glbuffer_destroy(GL_Buffer_t *buffer)
-{
-	glDeleteFramebuffers(1, &buffer->fbo);
-	glDeleteTextures(1, &buffer->texture);
-	free(buffer);
-}
-
 static int glprog_outtexture(GLProgram_t *program, GLenum textype)
 {
 	program->out = _glbuffer_createout(program, program->config->name);
 	if (program->out == NULL)
 		return -1;
 	return 0;
+}
+
+static void glprog_setoutput(GLProgram_t *program, GL_Buffer_t *out)
+{
+	while (program->next)
+		program = program->next;
+	program->out = out;
 }
 
 static int glprog_setup(GLProgram_t *program, GL_Buffer_t *out)
@@ -663,7 +673,14 @@ static GL_Buffer_t *gltexture_create(GLProgram_t *program, const char *name, con
 		id = 0;
 	}
 	else if (! strcmp("out", src))
-		return _glbuffer_createout(program, name);
+	{
+		GLProgram_t *last = program;
+		while (last->next)
+			last = last->next;
+		if (last->outwidth == 0)
+			_glprog_surfacesize(last);
+		return _glbuffer_createout(last, name);
+	}
 	else
 		id = program->lasttextureid++;
 	GLuint texture = 0;
@@ -779,8 +796,19 @@ static uint32_t gltexture_id(GL_Buffer_t *glbuffer)
 	return glbuffer->texture;
 }
 
+static uint32_t gltexture_framebuffer(GL_Buffer_t *glbuffer)
+{
+	return glbuffer->fbo;
+}
+
 static void gltexture_destroy(GL_Buffer_t *glbuffer)
 {
+	if (glbuffer == NULL)
+		return;
+	if (glbuffer->fbo)
+		glDeleteFramebuffers(1, &glbuffer->fbo);
+	if (glbuffer->texture)
+		glDeleteTextures(1, &glbuffer->texture);
 	free(glbuffer);
 }
 
@@ -796,10 +824,19 @@ static int _glprog_run(GLProgram_t *program, GL_Buffer_t *buffer, GLProgram_t *p
         	GLenum error = glCheckFramebufferStatus(GL_FRAMEBUFFER);
 		if (error != GL_FRAMEBUFFER_COMPLETE)
 			err("segl: framebuffer incomplet: %#xn", error);
+		/// intermediate buffers have the input size, the output buffer the transfer size
+		if (program->outwidth == 0)
+		{
+			program->outwidth = program->width;
+			program->outheight = program->height;
+		}
 	}
+	else if (program->outwidth == 0)
+		_glprog_surfacesize(program);
+	glViewport(0, 0, program->outwidth, program->outheight);
 	glClear(GL_COLOR_BUFFER_BIT);
 
-	/// this is the camera texture and should be GL_TEXTURE0 (buffer->unit == 0)
+	/// this is the camera texture and should be GL_TEXTURE0
 	glActiveTexture(GL_TEXTURE0 + buffer->unit);
 	glBindTexture(buffer->textype, buffer->texture);
 	glUniform1i(buffer->loc, buffer->unit);
@@ -834,6 +871,11 @@ static int _glprog_run(GLProgram_t *program, GL_Buffer_t *buffer, GLProgram_t *p
 static int glprog_run(GLProgram_t *program, GL_Buffer_t *buffer)
 {
 	return _glprog_run(program, buffer, NULL);
+}
+
+static void glprog_flush(GLProgram_t *program)
+{
+	glFlush();
 }
 
 static void glprog_stop(GLProgram_t *program, GL_Buffer_t *buffer)
@@ -967,11 +1009,9 @@ int glprog_setuniform(GLProgram_t *program, GLProgram_Uniform_t *uniform)
 static void glprog_destroy(GLProgram_t *program)
 {
 	if (program->next)
-		return glprog_destroy(program->next);
-	if (program->out)
-	{
-		glbuffer_destroy(program->out);
-	}
+		glprog_destroy(program->next);
+	if (program->next && program->out)
+		gltexture_destroy(program->out);
 	free(program->config);
 	GLProgram_Uniform_t *next;
 	for (GLProgram_Uniform_t *uniform = program->controls; uniform; uniform = next)
@@ -1027,14 +1067,13 @@ GLProgram_Function_t *glprog_function_get(const char *name)
 static void _glprog_uniform_setarray(GLProgram_Uniform_t *uniform, json_t *jvalue, unsigned char nbentries, Uniform_Type_e type)
 {
 	if (!uniform->value && type == Uniform_FLOAT_e)
-	{
-		err("segl: %s memory allocation error", uniform->name);
 		uniform->value = calloc(nbentries, sizeof(GLfloat));
-	}
 	if (!uniform->value && type == Uniform_INT_e)
-	{
-		err("segl: %s memory allocation error", uniform->name);
 		uniform->value = calloc(nbentries, sizeof(GLint));
+	if (!uniform->value)
+	{
+		err("segl: %s memory allocation error %m", uniform->name);
+		return;
 	}
 	GLfloat *fvalues = uniform->value;
 	GLint *ivalues = uniform->value;
@@ -1120,18 +1159,21 @@ static int _glprog_uniform_setvalue(GLProgram_Uniform_t *uniform, GLProgram_t *p
 			}
 			if (!uniform->value)
 				uniform->value = gltexture_loadTGA(program, uniform->name, value);
-
-			ret = 0;
+			if (uniform->value)
+				ret = 0;
 		}
 		break;
 		}
 	}
 	if (!uniform->value)
 	{
-		err("segl: %s memory allocation error", uniform->name);
 		int size = _glprog_uniform_size(uniform);
 		if (size > 0)
+		{
 			uniform->value = malloc(size);
+			if (!uniform->value)
+				err("segl: %s memory allocation error %m", uniform->name);
+		}
 	}
 	if (!uniform->value)
 		return ret;
@@ -1519,15 +1561,17 @@ static EGLProg_ops_t _gles2_ops = {
 	.create = glprog_create,
 	.create_controler = glprog_create_controler,
 	.setup = glprog_setup,
+	.setoutput = glprog_setoutput,
 	.buffer = {
 		.create = gltexture_create,
 		.attach = gltexture_attach,
 		.id = gltexture_id,
-		.getimage = glbuffer_getimage,
+		.framebuffer = gltexture_framebuffer,
 		.destroy = gltexture_destroy,
 	},
 	.run = glprog_run,
 	.stop = glprog_stop,
+	.flush = glprog_flush,
 	.setuniform = glprog_setuniform,
 	.destroy = glprog_destroy,
 	.loadjsonsetting = glprog_loadjsonsetting,

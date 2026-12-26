@@ -355,11 +355,11 @@ static void proto_close(void *arg)
 static void proto_destroy(void *arg)
 {
 	Proto_FILE_t *proto = (Proto_FILE_t *)arg;
-	if (proto->hlsfd)
+	if (proto->hlsfd > 0)
 	{
 		close(proto->hlsfd);
 	}
-	if (proto->fd[proto->currentfd])
+	if (proto->fd[proto->currentfd] > 0)
 	{
 		close(proto->fd[proto->currentfd]);
 	}

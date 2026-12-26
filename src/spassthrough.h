@@ -33,7 +33,8 @@ struct Convert_s
 	const char *name;
 	union {
 		struct {
-			int reserved:15;
+			int reserved:14;
+			int master:1;
 			int copy:1;
 		};
 		short int mode;
@@ -66,6 +67,9 @@ void spassthrough_convert_append(Convert_t *convert);
 Convert_t *spassthrough_convert_next(Convert_t *convert);
 
 extern Convert_t sconvert_passthrough;
+
+extern int (*g_passthrough_setflags)(Passthrough_t *, FrameBuffer_t *, int);
+int spassthrough_nsplits(Passthrough_t *dev);
 
 extern FastVideoDevice_ops_t spassthrough_ops;
 #endif

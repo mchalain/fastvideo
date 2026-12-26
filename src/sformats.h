@@ -11,9 +11,11 @@
 #define FOURCC_XR24  FOURCC('X','R','2','4')
 #define FOURCC_BGR4  FOURCC('B','G','R','4')
 #define FOURCC_BG24  FOURCC('B','G','2','4')
+#define FOURCC_BGR3  FOURCC('B','G','R','3')
 #define FOURCC_RG24  FOURCC('R','G','2','4')
 #define FOURCC_RGBA  FOURCC('R','G','B','A')
 #define FOURCC_RGB3  FOURCC('R','G','B','3')
+#define FOURCC_BGR3  FOURCC('B','G','R','3')
 #define FOURCC_RGB4  FOURCC('R','G','B','4')
 #define FOURCC_RGBP  FOURCC('R','G','B','P')
 #define FOURCC_RG16  FOURCC('R','G','1','6')
@@ -67,5 +69,7 @@
 #define FOURCC_RG565  FOURCC_RG16
 
 #define BPP_TO_BYTE(_bpp)	(((_bpp) + 7) / 8)
+
+uint32_t fastvideo_fourccmatching(uint32_t fourcc, uint32_t *entry);
 
 #endif

@@ -83,7 +83,8 @@ static int _dmabuf_open()
 		return _dma_heap;
 	static const char *devices[] = {
 		"/dev/dma_heap/linux,cma",
-		"/dev/dma_heap/reserved"
+		"/dev/dma_heap/reserved",
+		"/dev/dma_heap/system",
 	};
 
 	for(int i = 0; i < (sizeof(devices)/sizeof(*devices)); i++)
@@ -139,7 +140,10 @@ void *sdmabuf_map(int dmafd, size_t size, int write)
 		flags |= PROT_WRITE;
 	void *mem = mmap(0, size, flags, MAP_SHARED, dmafd, 0);
 	if (mem == MAP_FAILED)
+	{
 		err("sdmabuf: map failed %m");
+		return SDMABUF_FAILED;
+	}
 	return mem;
 }
 
@@ -152,7 +156,8 @@ void sdmabuf_destroy(int dmafd)
 {
 	if (!_cref)
 		return;
-	close(dmafd);
+	if (dmafd > 0)
+		close(dmafd);
 	_cref--;
 	if (_cref == 0)
 	{

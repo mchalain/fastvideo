@@ -14,3 +14,22 @@ SDRM_DISABLE_WRITEBACK=n
 SDRM_FASTER_TRANSFER=y
 
 SEGL_DRM_DISABLE_ATOMIC_COMMIT=n
+# without FASTGPU set current context for each buffers
+# This allows to pipe several egl plugins
+# but reduce the performances
+SEGL_FASTGPU=n
+# images rendered at the same time (option inflight=N),
+# the main loop waits the rendering with the fence file descriptor
+SEGL_INFLIGHT=n
+# one image rendered at a time, the next device waits the end of the rendering
+# with the fence file descriptor instead of blocking the main loop
+# (without effect with SEGL_INFLIGHT, which uses the fence file descriptor too)
+SEGL_FENCEFD=n
+# the drm native checks the event of the end of the commit (poll without timeout)
+# before reading it: segl_dequeue() never blocks the main loop into drmHandleEvent()
+SEGL_DRM_POLLSYNC=n
+# a thread waits the fence of the drm writeback and signals the next device with an eventfd
+# (without it, the main loop blocks on the fence poll for each image)
+SEGL_DRM_THREADED=y
+
+SPASSTHROUGH_ASYNCHRO=n
